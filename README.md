@@ -28,7 +28,9 @@ and shows every top-level window as a **live DWM thumbnail**:
   desktop, without switching the actual desktop. Windows on other desktops are
   shown live too.
 * **Click a card** to preview that desktop. **Click a window inside a
-  miniature** to jump straight to that desktop and focus that window in one go.
+  miniature** of another desktop and the miniature **zooms up to fill the
+  screen** while its window thumbnails fly to their real positions, then that
+  desktop is switched to instantly and the window is focused in one go.
 * **Clicking a thumbnail** reverses the animation (the clicked thumbnail is
   raised to the top of the z-order and the others dim slightly), then the app
   exits and the corresponding window is focused - switching virtual desktops
@@ -120,6 +122,12 @@ windows' real rectangles (with an optional short hold so you can see that
 starting state); the reverse animation returns every thumbnail to its window's
 rectangle, so hiding the overlay at the end is seamless. Cross-desktop view
 changes fade the new thumbnails in via the DWM thumbnail opacity.
+
+Clicking a window inside a *miniature* of another desktop uses a dedicated
+"dive" transition: the card grows from its place in the strip to the full
+screen while every window thumbnail inside it moves to that window's real
+rectangle, both driven by the same cubic ease-in/ease-out. The instant desktop
+switch at the end reveals the real windows exactly where the thumbnails landed.
 
 ## Virtual desktops
 

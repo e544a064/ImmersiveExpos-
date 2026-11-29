@@ -153,6 +153,25 @@ struct Anim {
 	fade_in: bool,
 }
 
+/// The "dive into a desktop" transition used when a window is clicked inside a
+/// miniature of a non-current desktop: the card grows to fill the screen while
+/// its window thumbnails fly to their real on-screen rectangles. The instant
+/// desktop switch at the end then reveals the real windows exactly there.
+struct Dive {
+	start_at: Instant,
+	dur: f64,
+	/// Index into `minis` of the desktop being zoomed into.
+	desktop: usize,
+	card_from: Rect,
+	card_to: Rect,
+	card: Rect,
+	from: Vec<Rect>,
+	to: Vec<Rect>,
+	cur: Vec<Rect>,
+	progress: f64,
+	target: Activate,
+}
+
 /// Guards against re-entering the window procedure while application state is
 /// already borrowed. Windows sends several messages synchronously from inside
 /// calls like `ShowWindow` and `SetCursor`; handling those re-entrantly would
@@ -172,6 +191,7 @@ pub struct App {
 	thumbs: Vec<Thumb>,
 	minis: Vec<DesktopMini>,
 	anim: Option<Anim>,
+	dive: Option<Dive>,
 	hover_thumb: Option<usize>,
 	hover_mini: Option<(usize, usize)>,
 	hover_card: Option<usize>,
@@ -286,10 +306,12 @@ impl App {
 		let desktops = Desktops::load();
 		let pid = unsafe { GetCurrentProcessId() };
 		let scan = topwin::scan(&desktops, pid, unsafe { GetConsoleWindow() });
-		let view = settings
-			.start_view
-			.unwrap_or(desktops.current)
-			.min(desktops.list.len().saturating_sub(1));
+		let view = (
+			settings
+			. start_view
+			. unwrap_or(desktops.current)
+			. min(desktops.list.len().saturating_sub(1))
+		);
 
 		let mut app = App {
 			hwnd,
@@ -304,6 +326,7 @@ impl App {
 			thumbs: Vec::new(),
 			minis: Vec::new(),
 			anim: None,
+			dive: None,
 			hover_thumb: None,
 			hover_mini: None,
 			hover_card: None,
@@ -560,6 +583,77 @@ impl App {
 		self.start_exit(chosen, Some(target), 0.6);
 	}
 
+	/// Start the zoom-into-the-desktop transition for a window clicked inside a
+	/// miniature of a non-current desktop. Returns false when that transition
+	/// does not apply (no switch needed, or no instant switch available), in
+	/// which case the caller falls back to the ordinary activation path.
+	fn begin_dive(&mut self, mini_index: usize, win: &WinInfo) -> bool {
+		if self.dive.is_some() || self.exit_started() {
+			return false;
+		}
+		self.desktops.refresh_current();
+		let needs_switch = win.desktop.is_some_and(|d| d != self.desktops.current);
+		if !needs_switch || !self.desktops.has_instant_switch() {
+			return false;
+		}
+
+		let (desktop, card_from, from, to) = {
+			let Some(mini) = self.minis.get(mini_index) else {
+				return false;
+			};
+			if mini.thumbs.is_empty() {
+				return false;
+			}
+			let from: Vec<Rect> = mini.thumbs.iter().map(|t| t.rect).collect();
+			let to: Vec<Rect> = (
+				mini
+				. thumbs
+				. iter()
+				. map(|t| self.start_rect_for(t.win.rect))
+				. collect()
+			);
+			(mini.desktop, mini.card, from, to)
+		};
+
+		// Everything except the chosen miniature leaves the stage.
+		self.thumbs.clear();
+		self.anim = None;
+		for (i, mini) in self.minis.iter_mut().enumerate() {
+			if i != mini_index {
+				mini.thumbs.clear();
+			}
+		}
+		self.hover_thumb = None;
+		self.hover_mini = None;
+		self.hover_card = None;
+
+		let target = Activate {
+			hwnd: win.hwnd,
+			desktop: win.desktop,
+			iconic: win.iconic,
+		};
+		self.dive = Some(Dive {
+			start_at: Instant::now(),
+			dur: (self.duration_ms * 1.05 / 1000.0).max(0.16),
+			desktop,
+			card_from,
+			card_to: self.screen,
+			card: card_from,
+			cur: from.clone(),
+			from,
+			to,
+			progress: 0.0,
+			target,
+		});
+		debug_log(&format!(
+			"dive into desktop {desktop} for hwnd {:#X}",
+			target.hwnd
+		));
+		self.update_cursor();
+		self.invalidate();
+		true
+	}
+
 	fn rebuild_view(&mut self, fade_in: bool, hold_ms: f64) {
 		self.thumbs.clear();
 		self.hover_thumb = None;
@@ -665,7 +759,7 @@ impl App {
 	}
 
 	fn begin_exit(&mut self, chosen: Option<usize>) {
-		if self.exit_started() {
+		if self.exit_started() || self.dive.is_some() {
 			return;
 		}
 		let mut chosen = chosen;
@@ -830,7 +924,7 @@ impl App {
 			if unsafe { (*ptr).quit } {
 				return 0;
 			}
-			let animating = unsafe { (*ptr).anim.is_some() };
+			let animating = unsafe { (*ptr).anim.is_some() || (*ptr).dive.is_some() };
 			if animating {
 				loop {
 					let more = unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) };
@@ -876,6 +970,10 @@ impl App {
 	}
 
 	fn tick(&mut self, now: Instant) {
+		if self.dive.is_some() {
+			self.tick_dive(now);
+			return;
+		}
 		let anim = match self.anim.take() {
 			Some(a) => a,
 			None => return,
@@ -922,6 +1020,56 @@ impl App {
 			self.anim = Some(anim);
 		}
 		self.invalidate();
+	}
+
+	fn tick_dive(&mut self, now: Instant) {
+		let Some(mut dive) = self.dive.take() else {
+			return;
+		};
+		let elapsed = now.saturating_duration_since(dive.start_at).as_secs_f64();
+		let t = if dive.dur <= 0.0 {
+			1.0
+		} else {
+			(elapsed / dive.dur).clamp(0.0, 1.0)
+		};
+		let e = ease_in_out(t);
+		dive.progress = t;
+		dive.card = Rect::lerp(dive.card_from, dive.card_to, e);
+
+		let (ox, oy) = (self.screen.left, self.screen.top);
+		let mut cur = Vec::with_capacity(dive.from.len());
+		for i in 0..dive.from.len() {
+			let rect = Rect::lerp(dive.from[i], dive.to[i], e);
+			cur.push(rect);
+			if let Some(thumb) = self.minis.get(dive.desktop).and_then(|m| m.thumbs.get(i)) {
+				if let Some(h) = thumb.dwm {
+					thumbs::apply(h, rect.translate(-ox, -oy), 255);
+				}
+			}
+		}
+		dive.cur = cur;
+
+		if t >= 1.0 {
+			self.finish_dive(dive);
+			return;
+		}
+		self.dive = Some(dive);
+		self.invalidate();
+	}
+
+	fn finish_dive(&mut self, dive: Dive) {
+		debug_log("dive complete");
+		self.quit = true;
+		// The instant switch cloaks the overlay exactly when the thumbnails sit
+		// on their real windows, so the desktop appears already in place.
+		self.activate_target(Some(dive.target));
+		if let Some(mini) = self.minis.get_mut(dive.desktop) {
+			mini.thumbs.clear();
+		}
+		self.dive = None;
+		unsafe {
+			ShowWindow(self.hwnd, SW_HIDE);
+		}
 	}
 
 	fn invalidate(&self) {
@@ -977,6 +1125,9 @@ impl App {
 	}
 
 	fn on_mouse_move(&mut self, lparam: LPARAM) {
+		if self.dive.is_some() {
+			return;
+		}
 		let (x, y) = self.mouse_pos(lparam);
 
 		let mini = self.hit_mini(x, y);
@@ -1005,15 +1156,25 @@ impl App {
 	}
 
 	fn on_lbutton_down(&mut self, lparam: LPARAM) {
-		if self.exit_started() {
+		if self.exit_started() || self.dive.is_some() {
 			return;
 		}
 		let (x, y) = self.mouse_pos(lparam);
+		debug_log(&format!(
+			"click at {x:.0},{y:.0} mini={:?} view={}",
+			self.hit_mini(x, y),
+			self.view
+		));
 
-		// A window inside a desktop miniature: jump straight there.
+		// A window inside a desktop miniature: zoom into that desktop and then
+		// jump straight to the window. Falls back to the ordinary activation when
+		// no desktop switch (or no instant switch) is involved.
 		if let Some((d, Some(t))) = self.hit_mini(x, y) {
 			if let Some(win) = self.minis.get(d).and_then(|m| m.thumbs.get(t)) {
 				let win = win.win.clone();
+				if self.begin_dive(d, &win) {
+					return;
+				}
 				self.activate_window(&win);
 			}
 			return;
@@ -1033,7 +1194,7 @@ impl App {
 	}
 
 	fn on_wheel(&mut self, wparam: WPARAM) {
-		if self.exit_started() || self.desktops.list.len() < 2 {
+		if self.exit_started() || self.dive.is_some() || self.desktops.list.len() < 2 {
 			return;
 		}
 		let delta = ((wparam >> 16) & 0xffff) as u16 as i16 as i32;
@@ -1045,7 +1206,7 @@ impl App {
 	}
 
 	fn on_key(&mut self, vk: WPARAM) {
-		if self.exit_started() {
+		if self.exit_started() || self.dive.is_some() {
 			return;
 		}
 		match vk {
@@ -1076,20 +1237,73 @@ impl App {
 		};
 		c.fill(self.screen, THEME.bg);
 
-		let exiting = self.exit_started();
-		if !exiting {
-			self.paint_strip(&c);
-			self.paint_header(&c);
-			if self.thumbs.is_empty() {
-				self.paint_empty(&c);
+		if self.dive.is_some() {
+			self.paint_dive(&c);
+		} else {
+			let exiting = self.exit_started();
+			if !exiting {
+				self.paint_strip(&c);
+				self.paint_header(&c);
+				if self.thumbs.is_empty() {
+					self.paint_empty(&c);
+				}
 			}
-		}
-		for i in 0..self.thumbs.len() {
-			self.paint_thumb(&c, i);
+			for i in 0..self.thumbs.len() {
+				self.paint_thumb(&c, i);
+			}
 		}
 
 		unsafe {
 			EndPaint(self.hwnd, &ps);
+		}
+	}
+
+	fn paint_dive(&self, c: &Canvas) {
+		let Some(dive) = &self.dive else {
+			return;
+		};
+		let s = self.dpi / 96.0;
+		c.fill_round(dive.card, 5.0 * s, THEME.bg);
+
+		if let Some(mini) = self.minis.get(dive.desktop) {
+			for (i, thumb) in mini.thumbs.iter().enumerate() {
+				let Some(rect) = dive.cur.get(i).copied() else {
+					continue;
+				};
+				if let Some(capture) = &thumb.capture {
+					capture.draw(c.hdc, c.client(rect));
+				} else if thumb.dwm.is_none() {
+					c.fill(rect, THEME.card);
+					let side = (rect.w().min(rect.h()) * 0.6).min(18.0 * s);
+					if thumb.win.icon != 0 && side >= 10.0 * s {
+						c.icon(
+							thumb.win.icon,
+							Rect::from_xywh(
+								rect.center().0 - side * 0.5,
+								rect.center().1 - side * 0.5,
+								side,
+								side,
+							),
+						);
+					}
+				}
+			}
+		}
+
+		// The card outline scales with it and fades out as it fills the screen.
+		let fade = (1.0 - dive.progress).clamp(0.0, 1.0);
+		if fade > 0.02 {
+			let base = if dive.desktop == self.view {
+				THEME.accent
+			} else {
+				THEME.border
+			};
+			c.stroke_round(
+				dive.card.inflate(1.5 * s),
+				5.0 * s,
+				2.0,
+				crate::util::blend(base, THEME.bg, fade),
+			);
 		}
 	}
 
