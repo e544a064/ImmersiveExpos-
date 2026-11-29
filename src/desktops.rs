@@ -92,6 +92,9 @@ impl Drop for Vdm {
 pub struct InstantSwitcher {
 	mgr: *mut c_void,
 	desktop_iid: GUID,
+	/// `IVirtualDesktop::GetId` is only known to be at this vtable slot on
+	/// Windows 11 (22621+); on Windows 10 the object is selected by index only.
+	verify_guid: bool,
 }
 
 impl InstantSwitcher {
@@ -111,10 +114,11 @@ impl InstantSwitcher {
 
 		unsafe {
 			let mut shell_unknown: *mut c_void = core::ptr::null_mut();
+			// The ImmersiveShell is an out-of-process server.
 			let hr = CoCreateInstance(
 				&CLSID_ImmersiveShell,
 				core::ptr::null_mut(),
-				CLSCTX_ALL,
+				CLSCTX_LOCAL_SERVER,
 				&IID_IUnknown,
 				&mut shell_unknown,
 			);
@@ -157,16 +161,16 @@ impl InstantSwitcher {
 			crate::ui::debug_log(&format!(
 				"instant desktop switch available (build {build}, {count} desktops)"
 			));
-			Some(InstantSwitcher { mgr, desktop_iid })
+			Some(InstantSwitcher {
+				mgr,
+				desktop_iid,
+				verify_guid: build >= 22621,
+			})
 		}
 	}
 
-	fn switch_to_index(&self, index: usize, expected: usize) -> bool {
+	fn switch_to_index(&self, index: usize, expected: &GUID) -> bool {
 		unsafe {
-			if manager_count(self.mgr) != expected as i32 {
-				return false;
-			}
-
 			let mut array: *mut c_void = core::ptr::null_mut();
 			let get_desktops: unsafe extern "system" fn(
 				*mut c_void,
@@ -180,7 +184,7 @@ impl InstantSwitcher {
 				core::mem::transmute(com_slot(array, 3));
 			let mut count = 0i32;
 			let hr = get_count(array, &mut count);
-			if hr < 0 || count != expected as i32 {
+			if hr < 0 || count <= 0 {
 				com_release(array);
 				return false;
 			}
@@ -191,10 +195,43 @@ impl InstantSwitcher {
 				*const GUID,
 				*mut *mut c_void,
 			) -> HRESULT = core::mem::transmute(com_slot(array, 4));
+
+			// Prefer the registry index, but do not trust it blindly: the internal
+			// order can differ from the registry snapshot if a desktop was created
+			// or removed elsewhere. Verify the object's GUID and, if needed,
+			// search the whole array for the right one.
 			let mut desktop: *mut c_void = core::ptr::null_mut();
-			let hr = get_at(array, index as i32, &self.desktop_iid, &mut desktop);
+			if (
+				(index as i32) < count
+				&& get_at(array, index as i32, &self.desktop_iid, &mut desktop) < 0
+			) {
+				desktop = core::ptr::null_mut();
+			}
+			if self.verify_guid && !desktop.is_null() {
+				if let Some(id) = desktop_guid(desktop) {
+					if id != *expected {
+						com_release(desktop);
+						desktop = core::ptr::null_mut();
+					}
+				}
+			}
+			if self.verify_guid && desktop.is_null() {
+				for i in 0..count {
+					let mut candidate: *mut c_void = core::ptr::null_mut();
+					if get_at(array, i, &self.desktop_iid, &mut candidate) < 0
+						|| candidate.is_null()
+					{
+						continue;
+					}
+					if desktop_guid(candidate) == Some(*expected) {
+						desktop = candidate;
+						break;
+					}
+					com_release(candidate);
+				}
+			}
 			com_release(array);
-			if hr < 0 || desktop.is_null() {
+			if desktop.is_null() {
 				return false;
 			}
 
@@ -207,6 +244,7 @@ impl InstantSwitcher {
 			hr >= 0
 		}
 	}
+
 }
 
 impl Drop for InstantSwitcher {
@@ -214,6 +252,18 @@ impl Drop for InstantSwitcher {
 		unsafe {
 			com_release(self.mgr);
 		}
+	}
+}
+
+unsafe fn desktop_guid(desktop: *mut c_void) -> Option<GUID> {
+	let get_id: unsafe extern "system" fn(*mut c_void, *mut GUID) -> HRESULT = (
+		core::mem::transmute(com_slot(desktop, 4))
+	);
+	let mut id = GUID::ZERO;
+	if get_id(desktop, &mut id) >= 0 {
+		Some(id)
+	} else {
+		None
 	}
 }
 
@@ -328,25 +378,11 @@ impl Desktops {
 			return false;
 		}
 
-		if let Some(instant) = &self.instant {
-			if instant.switch_to_index(target, self.list.len()) {
-				let wanted = self.list[target].id;
-				// Wait for Explorer to publish the new current desktop, then give
-				// DWM a moment to uncloak the target desktop's windows.
-				for _ in 0..80 {
-					if current_desktop_id() == Some(wanted) {
-						break;
-					}
-					std::thread::sleep(std::time::Duration::from_millis(5));
-				}
-				self.current = target;
-				crate::ui::debug_log("desktop switch: instant");
-				std::thread::sleep(std::time::Duration::from_millis(45));
-				return true;
-			}
-			crate::ui::debug_log("desktop switch: instant path failed, using hotkeys");
+		if self.try_instant_switch(target) {
+			return true;
 		}
 
+		crate::ui::debug_log("desktop switch: instant path failed, using hotkeys");
 		let (vk, steps) = if target > cur {
 			(VK_RIGHT as u8, target - cur)
 		} else {
@@ -362,6 +398,40 @@ impl Desktops {
 		std::thread::sleep(std::time::Duration::from_millis(220));
 		true
 	}
+
+	/// Try the non-animated switch twice: the cached shell object can be left
+	/// disconnected (for example after Explorer restarts), so on failure it is
+	/// dropped and rebuilt before falling back to the animated hotkey path.
+	fn try_instant_switch(&mut self, target: usize) -> bool {
+		let wanted = self.list[target].id;
+		for attempt in 0..2 {
+			let ok = (
+				self
+				. instant
+				. as_ref()
+				. is_some_and(|instant| instant.switch_to_index(target, &wanted))
+			);
+			if ok {
+				// Wait for Explorer to publish the new current desktop, then give
+				// DWM a moment to uncloak the target desktop's windows.
+				for _ in 0..80 {
+					if current_desktop_id() == Some(wanted) {
+						break;
+					}
+					std::thread::sleep(std::time::Duration::from_millis(5));
+				}
+				self.current = target;
+				crate::ui::debug_log("desktop switch: instant");
+				std::thread::sleep(std::time::Duration::from_millis(45));
+				return true;
+			}
+			if attempt == 0 {
+				self.instant = InstantSwitcher::create();
+			}
+		}
+		false
+	}
+
 }
 
 fn current_desktop_id() -> Option<GUID> {

@@ -356,6 +356,7 @@ extern "system" {
 	pub fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32;
 }
 pub const CLSCTX_ALL: u32 = 0x17;
+pub const CLSCTX_LOCAL_SERVER: u32 = 0x4;
 pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
 
 /* ------------------------------------------------------------------ */

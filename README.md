@@ -131,12 +131,15 @@ changes fade the new thumbnails in via the DWM thumbnail opacity.
 * Switching desktops uses the shell's internal
   `IVirtualDesktopManagerInternal::SwitchDesktop`, which switches **without**
   the slide animation (the shell's own hotkey calls a separate
-  `SwitchDesktopWithAnimation` method). That interface id and vtable layout
-  change between Windows builds, so the build number selects a known layout,
-  the object is validated with `GetCount` before use, and anything unexpected
-  makes the app fall back to the `Win+Ctrl+Left/Right` shortcut. In that
-  fallback case the overlay dismisses itself immediately instead of playing the
-  reverse animation first, so you still never get two transitions in a row.
+  `SwitchDesktopWithAnimation` method). The interface id and vtable layout
+  change between Windows builds, so the build number selects a known layout;
+  the object is validated with `GetCount`, the target desktop is matched by its
+  GUID, and a failed call retries with a freshly created shell object before
+  falling back to `Win+Ctrl+Left/Right`. In that fallback case the overlay
+  dismisses itself immediately instead of playing the reverse animation first,
+  so you still never get two transitions in a row. (The core approach mirrors
+  [Ciantic/VirtualDesktopAccessor](https://github.com/Ciantic/VirtualDesktopAccessor),
+  which uses the same non-animated `SwitchDesktop`.)
 
 ## Known limits / design notes
 
