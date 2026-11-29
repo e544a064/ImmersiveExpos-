@@ -382,6 +382,8 @@ pub const WM_SETCURSOR: u32 = 0x0020;
 pub const WM_GETICON: u32 = 0x007F;
 pub const WM_CAPTURECHANGED: u32 = 0x0215;
 
+pub const BLACK_BRUSH: i32 = 4;
+
 pub const GWLP_USERDATA: i32 = -21;
 pub const GWL_EXSTYLE: i32 = -20;
 pub const GCLP_HICON: i32 = -14;
@@ -542,6 +544,7 @@ extern "system" {
 	pub fn PostQuitMessage(code: i32);
 	pub fn InvalidateRect(hwnd: HWND, r: *const RECT, erase: BOOL) -> BOOL;
 	pub fn UpdateWindow(hwnd: HWND) -> BOOL;
+	pub fn ValidateRect(hwnd: HWND, rect: *const RECT) -> BOOL;
 	pub fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
 	pub fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> BOOL;
 	pub fn GetClientRect(hwnd: HWND, r: *mut RECT) -> BOOL;
@@ -561,6 +564,9 @@ extern "system" {
 
 #[link(name = "gdi32")]
 extern "system" {
+	/// Push the pending GDI batch to the window surface. Windows otherwise keeps
+	/// blits queued until the thread goes idle, which made animations appear late.
+	pub fn GdiFlush() -> BOOL;
 	pub fn CreateCompatibleDC(hdc: HDC) -> HDC;
 	pub fn CreateCompatibleBitmap(hdc: HDC, w: i32, h: i32) -> HBITMAP;
 	pub fn DeleteDC(hdc: HDC) -> BOOL;

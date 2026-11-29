@@ -12,8 +12,6 @@ use crate::topwin::{self, WinInfo};
 use crate::wallpaper::Wallpaper;
 use crate::util::{ease_in_out, wide, Rect};
 
-/// How strongly the wallpaper shows through the overlay background.
-const BG_DIM: f64 = 0.7;
 /// Distinct wallpaper images kept in memory at once.
 const MAX_WALLPAPERS: usize = 8;
 
@@ -125,6 +123,37 @@ impl Drop for BackBuffer {
 	}
 }
 
+/// Everything that only changes when the view, the desktop list or the hover
+/// state changes: background, wallpaper, the left strip and the header. Kept in
+/// its own memory bitmap so an animation frame is just one blit plus the
+/// thumbnail chrome, instead of repainting the whole overlay.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SceneKey {
+	width: i32,
+	height: i32,
+	view: usize,
+	current: usize,
+	hover_mini: Option<(usize, usize)>,
+	hover_card: Option<usize>,
+	exiting: bool,
+	rev: u64,
+}
+
+struct Scene {
+	dc: HDC,
+	bitmap: HBITMAP,
+	key: SceneKey,
+}
+
+impl Drop for Scene {
+	fn drop(&mut self) {
+		unsafe {
+			DeleteDC(self.dc);
+			DeleteObject(self.bitmap);
+		}
+	}
+}
+
 /// A window drawn inside a desktop miniature in the left strip.
 struct MiniThumb {
 	win: WinInfo,
@@ -225,10 +254,12 @@ pub struct App {
 	gap: f64,
 	wallpapers: Vec<Wallpaper>,
 	wallpaper_for: Vec<Option<usize>>,
-	bg_alpha: f64,
-	bg_prev: Option<usize>,
 	backbuffer: Option<BackBuffer>,
 	logged_first_paint: bool,
+	scene: Option<Scene>,
+	/// Bumped whenever the static layer's content changes (layout rebuilds,
+	/// miniatures added or removed).
+	scene_rev: u64,
 }
 
 pub fn run(settings: Settings) -> Result<(), String> {
@@ -263,6 +294,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
 		lpfnWndProc: Some(wndproc),
 		hInstance: instance,
 		hCursor: unsafe { LoadCursorW(0, make_int_resource(IDC_ARROW)) },
+		hbrBackground: unsafe { GetStockObject(BLACK_BRUSH) } as HBRUSH,
 		lpszClassName: class_name.as_ptr(),
 		..Default::default()
 	};
@@ -305,7 +337,9 @@ pub fn run(settings: Settings) -> Result<(), String> {
 	));
 	unsafe {
 		SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *app as *mut App as isize);
-		// Paint the first frame before the window is visible.
+		// Put the first frame on the window's surface before it is visible, and
+		// paint again once it is, so the very first composited frame already has
+		// the artwork (wallpaper included).
 		InvalidateRect(hwnd, core::ptr::null(), 0);
 		UpdateWindow(hwnd);
 		ShowWindow(hwnd, SW_SHOW);
@@ -319,7 +353,10 @@ pub fn run(settings: Settings) -> Result<(), String> {
 			SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
 		);
 		force_foreground(hwnd);
+		// Paint the first frame now that the window is visible.
+		InvalidateRect(hwnd, core::ptr::null(), 0);
 		UpdateWindow(hwnd);
+		GdiFlush();
 		DwmFlush();
 	}
 
@@ -385,10 +422,10 @@ impl App {
 			gap: settings.gap * dpi / 96.0,
 			wallpapers: Vec::new(),
 			wallpaper_for: vec![None; desktop_count],
-			bg_alpha: BG_DIM,
-			bg_prev: None,
 			backbuffer: None,
 			logged_first_paint: false,
+			scene: None,
+			scene_rev: 0,
 		};
 		app.load_wallpapers(can_load_wallpaper);
 		app.rebuild_minis();
@@ -588,6 +625,7 @@ impl App {
 		for m in &mut self.minis {
 			m.thumbs.clear();
 		}
+		self.scene_rev = self.scene_rev.wrapping_add(1);
 		self.hover_mini = None;
 		self.hover_card = None;
 	}
@@ -683,8 +721,6 @@ impl App {
 		self.hover_thumb = None;
 		self.hover_mini = None;
 		self.hover_card = None;
-		self.bg_alpha = BG_DIM;
-		self.bg_prev = None;
 
 		let target = Activate {
 			hwnd: win.hwnd,
@@ -744,8 +780,12 @@ impl App {
 		));
 	}
 
-	fn draw_wallpaper(&self, c: &Canvas, desktop: usize, rect: Rect, alpha: f64) {
-		if alpha <= 0.01 || rect.w() < 2.0 || rect.h() < 2.0 {
+	fn has_wallpaper(&self, desktop: usize) -> bool {
+		self.wallpaper_for.get(desktop).copied().flatten().is_some()
+	}
+
+	fn draw_wallpaper(&self, c: &Canvas, desktop: usize, rect: Rect) {
+		if rect.w() < 2.0 || rect.h() < 2.0 {
 			return;
 		}
 		let Some(index) = self.wallpaper_for.get(desktop).copied().flatten() else {
@@ -754,14 +794,36 @@ impl App {
 		let Some(wallpaper) = self.wallpapers.get(index) else {
 			return;
 		};
-		wallpaper.draw(c.hdc, c.client(rect), alpha);
+		wallpaper.draw(c.hdc, c.client(rect));
+	}
+
+	fn draw_wallpaper_fast(&self, c: &Canvas, desktop: usize, rect: Rect) {
+		if rect.w() < 2.0 || rect.h() < 2.0 {
+			return;
+		}
+		let Some(index) = self.wallpaper_for.get(desktop).copied().flatten() else {
+			return;
+		};
+		let Some(wallpaper) = self.wallpapers.get(index) else {
+			return;
+		};
+		wallpaper.draw_fast(c.hdc, c.client(rect));
+	}
+
+	fn draw_wallpaper_mini(&self, c: &Canvas, desktop: usize, rect: Rect) {
+		if rect.w() < 2.0 || rect.h() < 2.0 {
+			return;
+		}
+		let Some(index) = self.wallpaper_for.get(desktop).copied().flatten() else {
+			return;
+		};
+		let Some(wallpaper) = self.wallpapers.get(index) else {
+			return;
+		};
+		wallpaper.draw_mini(c.hdc, c.client(rect));
 	}
 
 	fn rebuild_view(&mut self, fade_in: bool, hold_ms: f64) {
-		if !fade_in {
-			self.bg_prev = None;
-			self.bg_alpha = BG_DIM;
-		}
 		self.thumbs.clear();
 		self.hover_thumb = None;
 
@@ -850,6 +912,7 @@ impl App {
 			target: None,
 			fade_in,
 		});
+		self.scene_rev = self.scene_rev.wrapping_add(1);
 		self.invalidate();
 	}
 
@@ -857,10 +920,7 @@ impl App {
 		if idx == self.view || idx >= self.desktops.list.len() || self.exit_started() {
 			return;
 		}
-		let previous = self.view;
 		self.view = idx;
-		self.bg_prev = Some(previous);
-		self.bg_alpha = 0.0;
 		self.rebuild_view(true, 0.0);
 	}
 
@@ -942,8 +1002,6 @@ impl App {
 	/// keep on top (if any); `target` is the window to focus when it ends.
 	fn start_exit(&mut self, chosen: Option<usize>, target: Option<Activate>, factor: f64) {
 		self.hide_minis();
-		self.bg_alpha = BG_DIM;
-		self.bg_prev = None;
 		self.hover_thumb = None;
 
 		let from: Vec<Rect> = self.thumbs.iter().map(|t| t.cur).collect();
@@ -1046,6 +1104,14 @@ impl App {
 					if msg.message == WM_QUIT {
 						return msg.wParam as i32;
 					}
+					if msg.message == WM_PAINT {
+						// The newest frame is painted by UpdateWindow below;
+						// painting here too would double the per-frame cost.
+						unsafe {
+							ValidateRect((*ptr).hwnd, core::ptr::null());
+						}
+						continue;
+					}
 					unsafe {
 						TranslateMessage(&msg);
 						DispatchMessageW(&msg);
@@ -1067,6 +1133,9 @@ impl App {
 				}
 				unsafe {
 					UpdateWindow((*ptr).hwnd);
+					// Push the batched GDI drawing to the window surface before
+					// waiting for the next composition.
+					GdiFlush();
 					DwmFlush();
 				}
 			} else {
@@ -1103,19 +1172,6 @@ impl App {
 		} else {
 			1.0
 		};
-		if anim.kind == Kind::Intro {
-			if anim.fade_in {
-				self.bg_alpha = BG_DIM * fade;
-				if fade >= 1.0 {
-					self.bg_prev = None;
-				}
-			} else {
-				self.bg_alpha = BG_DIM;
-			}
-		} else {
-			self.bg_alpha = BG_DIM + (1.0 - BG_DIM) * e;
-			self.bg_prev = None;
-		}
 
 		let (ox, oy) = (self.screen.left, self.screen.top);
 		for (i, th) in self.thumbs.iter_mut().enumerate() {
@@ -1159,7 +1215,6 @@ impl App {
 			(elapsed / dive.dur).clamp(0.0, 1.0)
 		};
 		let e = ease_in_out(t);
-		self.bg_alpha = BG_DIM + (1.0 - BG_DIM) * e;
 		dive.progress = t;
 		dive.card = Rect::lerp(dive.card_from, dive.card_to, e);
 
@@ -1196,6 +1251,80 @@ impl App {
 		self.dive = None;
 		unsafe {
 			ShowWindow(self.hwnd, SW_HIDE);
+		}
+	}
+
+	fn scene_key(&self, width: i32, height: i32) -> SceneKey {
+		SceneKey {
+			width,
+			height,
+			view: self.view,
+			current: self.desktops.current,
+			hover_mini: self.hover_mini,
+			hover_card: self.hover_card,
+			exiting: self.exit_started(),
+			rev: self.scene_rev,
+		}
+	}
+
+	/// Return the cached static layer, painting it first if anything it depends
+	/// on changed.
+	fn ensure_scene(&mut self, width: i32, height: i32) -> HDC {
+		let key = self.scene_key(width, height);
+		if let Some(scene) = &self.scene {
+			if scene.key == key {
+				return scene.dc;
+			}
+		}
+		self.scene = None;
+
+		unsafe {
+			let screen = GetDC(0);
+			if screen == 0 {
+				return 0;
+			}
+			let dc = CreateCompatibleDC(screen);
+			let bitmap = CreateCompatibleBitmap(screen, width.max(1), height.max(1));
+			ReleaseDC(0, screen);
+			if dc == 0 || bitmap == 0 {
+				if dc != 0 {
+					DeleteDC(dc);
+				}
+				if bitmap != 0 {
+					DeleteObject(bitmap);
+				}
+				return 0;
+			}
+			SelectObject(dc, bitmap);
+			self.scene = Some(Scene { dc, bitmap, key });
+		}
+
+		let scene_dc = self.scene.as_ref().map(|s| s.dc).unwrap_or(0);
+		if scene_dc == 0 {
+			return 0;
+		}
+		let c = Canvas {
+			hdc: scene_dc,
+			dpi: self.dpi,
+			origin: (self.screen.left, self.screen.top),
+		};
+		self.paint_scene_background(&c);
+		scene_dc
+	}
+
+	/// Background, wallpaper, strip and header - everything that stays still
+	/// while thumbnails move.
+	fn paint_scene_background(&self, c: &Canvas) {
+		if !self.has_wallpaper(self.view) {
+			c.fill(self.screen, THEME.bg);
+		}
+		self.draw_wallpaper(c, self.view, self.screen);
+		if !self.exit_started() {
+			self.paint_strip(c);
+			self.paint_header(c);
+			if self.thumbs.is_empty() {
+				self.paint_empty(c);
+			}
 		}
 	}
 
@@ -1391,8 +1520,7 @@ impl App {
 		if !self.logged_first_paint {
 			self.logged_first_paint = true;
 			debug_log(&format!(
-				"first paint (bg_alpha={:.2}, wallpaper={})",
-				self.bg_alpha,
+				"first paint (wallpaper={})",
 				self.wallpaper_for
 				. get(self.view)
 				. copied()
@@ -1420,25 +1548,20 @@ impl App {
 			dpi: self.dpi,
 			origin: (self.screen.left, self.screen.top),
 		};
-		c.fill(self.screen, THEME.bg);
-		if self.dive.is_none() {
-			if let Some(previous) = self.bg_prev {
-				let alpha = (BG_DIM - self.bg_alpha).max(0.0);
-				self.draw_wallpaper(&c, previous, self.screen, alpha);
-			}
-			self.draw_wallpaper(&c, self.view, self.screen, self.bg_alpha);
-		}
-
 		if self.dive.is_some() {
+			c.fill(self.screen, THEME.bg);
 			self.paint_dive(&c);
 		} else {
-			let exiting = self.exit_started();
-			if !exiting {
-				self.paint_strip(&c);
-				self.paint_header(&c);
-				if self.thumbs.is_empty() {
-					self.paint_empty(&c);
+			// The background, wallpaper and strip only change with the view or
+			// the hover state; blit the cached copy and paint just the moving
+			// thumbnails.
+			let scene = self.ensure_scene(width, height);
+			if scene != 0 {
+				unsafe {
+					BitBlt(target, 0, 0, width, height, scene, 0, 0, SRCCOPY);
 				}
+			} else {
+				self.paint_scene_background(&c);
 			}
 			for i in 0..self.thumbs.len() {
 				self.paint_thumb(&c, i);
@@ -1462,7 +1585,7 @@ impl App {
 		};
 		let s = self.dpi / 96.0;
 		c.fill_round(dive.card, 5.0 * s, THEME.bg);
-		self.draw_wallpaper(c, dive.desktop, dive.card, self.bg_alpha);
+		self.draw_wallpaper_fast(c, dive.desktop, dive.card);
 
 		if let Some(mini) = self.minis.get(dive.desktop) {
 			for (i, thumb) in mini.thumbs.iter().enumerate() {
@@ -1590,7 +1713,7 @@ impl App {
 
 			// The miniature itself: a scaled copy of the desktop's layout.
 			c.fill_round(m.card, 5.0 * s, THEME.bg);
-			self.draw_wallpaper(c, m.desktop, m.card.inset(1.0 * s), BG_DIM);
+			self.draw_wallpaper_mini(c, m.desktop, m.card.inset(1.0 * s));
 			for (ti, t) in m.thumbs.iter().enumerate() {
 				if let Some(cap) = &t.capture {
 					cap.draw(c.hdc, c.client(t.rect));

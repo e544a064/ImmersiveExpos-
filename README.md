@@ -14,9 +14,9 @@ and shows every top-level window as a **live DWM thumbnail**:
   with the same stacking order.
 * Every preview uses the desktop's **wallpaper** — the main view and each
   left-hand miniature. Per-desktop wallpapers are used where Windows stores
-  one, otherwise the current wallpaper. It is dimmed while the overlay is up so
-  thumbnails and labels stay readable, and brightens back to full during the
-  exit/dive so the hand-off to the real desktop is seamless.
+  one, otherwise the current wallpaper. Each one is cover-cropped and dimmed
+  once at load, so it is present in the very first frame and costs a single
+  blit per frame while the overlay is open.
 * They then animate (ease-in/ease-out) into a packed layout that satisfies, in
   priority order:
   1. every thumbnail is fully visible and nothing overlaps;
@@ -128,16 +128,23 @@ starting state); the reverse animation returns every thumbnail to its window's
 rectangle, so hiding the overlay at the end is seamless. Cross-desktop view
 changes fade the new thumbnails in via the DWM thumbnail opacity.
 
+The background, wallpaper and left strip only change when the view or the hover
+state does, so they are painted once into a cached bitmap. An animation frame is
+therefore one blit of that layer plus the few moving thumbnail borders and
+titles (about 6 ms for a dozen windows on a 3440x1440 display), and the window
+surface is published once per frame with a single `BitBlt` followed by
+`GdiFlush()` and `DwmFlush()`.
+
 Clicking a window inside a *miniature* of another desktop uses a dedicated
 "dive" transition: the card grows from its place in the strip to the full
 screen while every window thumbnail inside it moves to that window's real
 rectangle, both driven by the same cubic ease-in/ease-out. The instant desktop
 switch at the end reveals the real windows exactly where the thumbnails landed.
 
-Wallpapers are decoded once per desktop with GDI+ and blitted with
-`AlphaBlend`. They are dimmed while the overlay is up and the dimming is lifted
-during the exit and the dive, so the last frame before the overlay disappears
-matches the real desktop behind it.
+Wallpapers are decoded once per desktop with GDI+, cover-cropped to the monitor
+and pre-dimmed against the overlay background, so drawing one is a plain
+`BitBlt` instead of a full-screen `AlphaBlend`. The miniatures use a pre-scaled
+quarter-size copy, and the growing dive card uses the fast stretch mode.
 
 ## Virtual desktops
 
@@ -206,7 +213,7 @@ matches the real desktop behind it.
 | `src/topwin.rs` | top-level window enumeration and filtering |
 | `src/thumbs.rs` | DWM thumbnails and the capture fallback |
 | `src/draw.rs` | GDI canvas, colours, fonts |
-| `src/wallpaper.rs` | GDI+ wallpaper loading and `AlphaBlend` drawing |
+| `src/wallpaper.rs` | GDI+ wallpaper loading, pre-cropping and blitting |
 | `src/util.rs` | `Rect`, `GUID`, easing and colour helpers |
 
 ## Development

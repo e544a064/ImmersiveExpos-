@@ -1,15 +1,19 @@
 //! Desktop wallpaper loading and drawing.
 //!
-//! GDI+ decodes the image once (JPEG/PNG/...), draws it into a memory bitmap
-//! scaled to at most one monitor, and the overlay later blits it with
-//! `AlphaBlend`. Blending over the dark overlay background is what dims the
-//! wallpaper; the alpha is also used to fade it between desktops and to bring
-//! it back to full brightness during the exit animation.
+//! GDI+ decodes the image once and draws it, pre-cropped to one monitor and
+//! pre-dimmed against the overlay background, into a memory DC. Painting then
+//! only needs a plain `BitBlt` (main view) or `StretchBlt` (miniatures, dive),
+//! which is an order of magnitude cheaper than a full-screen `AlphaBlend` on
+//! every frame.
 
 use core::ffi::c_void;
 
+use crate::draw::THEME;
 use crate::ffi::*;
 use crate::util::{wide, Rect};
+
+/// Brightness of the wallpaper while the overlay is open. Baked in at load.
+const DIMMED: f32 = 0.8;
 
 #[repr(C)]
 struct GdiplusStartupInput {
@@ -20,12 +24,19 @@ struct GdiplusStartupInput {
 }
 
 #[repr(C)]
-#[derive(Copy, Clone)]
-struct BlendFunction {
-	blend_op: u8,
-	blend_flags: u8,
-	source_constant_alpha: u8,
-	alpha_format: u8,
+struct ColorMatrix {
+	m: [[f32; 5]; 5],
+}
+
+impl ColorMatrix {
+	fn alpha_scale(alpha: f32) -> ColorMatrix {
+		let mut m = [[0.0f32; 5]; 5];
+		for (i, row) in m.iter_mut().enumerate() {
+			row[i] = 1.0;
+		}
+		m[3][3] = alpha;
+		ColorMatrix { m }
+	}
 }
 
 #[link(name = "gdiplus")]
@@ -44,6 +55,16 @@ extern "system" {
 	fn GdipDeleteGraphics(graphics: *mut c_void) -> i32;
 	fn GdipSetInterpolationMode(graphics: *mut c_void, mode: i32) -> i32;
 	fn GdipSetPixelOffsetMode(graphics: *mut c_void, mode: i32) -> i32;
+	fn GdipCreateImageAttributes(attrs: *mut *mut c_void) -> i32;
+	fn GdipDisposeImageAttributes(attrs: *mut c_void) -> i32;
+	fn GdipSetImageAttributesColorMatrix(
+		attrs: *mut c_void,
+		adjust_type: i32,
+		enable: i32,
+		matrix: *const ColorMatrix,
+		gray_matrix: *const ColorMatrix,
+		flags: i32,
+	) -> i32;
 	fn GdipDrawImageRectRectI(
 		graphics: *mut c_void,
 		image: *mut c_void,
@@ -60,23 +81,6 @@ extern "system" {
 		callback: *const c_void,
 		callback_data: *const c_void,
 	) -> i32;
-}
-
-#[link(name = "msimg32")]
-extern "system" {
-	fn AlphaBlend(
-		dest: HDC,
-		dx: i32,
-		dy: i32,
-		dw: i32,
-		dh: i32,
-		src: HDC,
-		sx: i32,
-		sy: i32,
-		sw: i32,
-		sh: i32,
-		blend: BlendFunction,
-	) -> BOOL;
 }
 
 /// Keeps GDI+ alive for as long as wallpaper images exist.
@@ -113,15 +117,19 @@ impl Drop for Gdiplus {
 pub struct Wallpaper {
 	dc: HDC,
 	bitmap: HBITMAP,
+	/// Pre-scaled copy for the small desktop miniatures, so they never have to
+	/// filter the full-screen image down to a few hundred pixels.
+	mini_dc: HDC,
+	mini_bitmap: HBITMAP,
 	pub path: String,
 	width: i32,
 	height: i32,
 }
 
 impl Wallpaper {
-	/// Load and (if needed) downscale an image, keeping its RGB data in a
-	/// memory DC ready for `AlphaBlend`.
-	pub fn load(path: &str, max_width: i32, max_height: i32) -> Option<Wallpaper> {
+	/// Load, cover-crop to the monitor, dim once, and keep the pixels in a
+	/// memory DC ready for `BitBlt` / `StretchBlt`.
+	pub fn load(path: &str, target_width: i32, target_height: i32) -> Option<Wallpaper> {
 		unsafe {
 			let file = wide(path);
 			let mut image: *mut c_void = core::ptr::null_mut();
@@ -138,11 +146,8 @@ impl Wallpaper {
 				return None;
 			}
 
-			// Crop/scale the source once to exactly cover one monitor: the
-			// main view then draws it 1:1, and every smaller preview only ever
-			// downscales it.
-			let width = max_width.max(1);
-			let height = max_height.max(1);
+			let width = target_width.max(1);
+			let height = target_height.max(1);
 			let src_aspect = iw as f64 / ih as f64;
 			let dst_aspect = width as f64 / height as f64;
 			let (sx, sy, sw, sh) = if src_aspect > dst_aspect {
@@ -172,13 +177,39 @@ impl Wallpaper {
 				return None;
 			}
 
-			// Keep the bitmap selected in the memory DC for the lifetime of
-			// this Wallpaper: AlphaBlend reads from that DC.
+			// Keep the bitmap selected in the memory DC for the lifetime of this
+			// Wallpaper: BitBlt/StretchBlt read from that DC.
 			SelectObject(dc, bitmap);
+
+			// Fill with the overlay background, then draw the wallpaper at DIMMED
+			// opacity over it. The result is opaque and needs no blending later.
+			let brush = CreateSolidBrush(THEME.bg);
+			let full = RECT {
+				left: 0,
+				top: 0,
+				right: width,
+				bottom: height,
+			};
+			FillRect(dc, &full, brush);
+			DeleteObject(brush);
+
 			let mut graphics: *mut c_void = core::ptr::null_mut();
 			if GdipCreateFromHDC(dc, &mut graphics) == 0 && !graphics.is_null() {
 				GdipSetInterpolationMode(graphics, 7); // HighQualityBicubic
 				GdipSetPixelOffsetMode(graphics, 2); // Half
+
+				let mut attrs: *mut c_void = core::ptr::null_mut();
+				if GdipCreateImageAttributes(&mut attrs) == 0 && !attrs.is_null() {
+					let matrix = ColorMatrix::alpha_scale(DIMMED);
+					GdipSetImageAttributesColorMatrix(
+						attrs,
+						1, // ColorAdjustTypeBitmap
+						1, // enable
+						&matrix,
+						core::ptr::null(),
+						0, // ColorMatrixFlagsDefault
+					);
+				}
 				GdipDrawImageRectRectI(
 					graphics,
 					image,
@@ -191,17 +222,37 @@ impl Wallpaper {
 					sw,
 					sh,
 					2, // UnitPixel
-					core::ptr::null(),
+					attrs,
 					core::ptr::null(),
 					core::ptr::null(),
 				);
+				if !attrs.is_null() {
+					GdipDisposeImageAttributes(attrs);
+				}
 				GdipDeleteGraphics(graphics);
 			}
 			GdipDisposeImage(image);
 
+			// Small copy for the miniatures (same aspect, quarter resolution).
+			let mini_width = (width / 4).max(1);
+			let mini_height = (height / 4).max(1);
+			let mini_screen = GetDC(0);
+			let mini_dc = CreateCompatibleDC(mini_screen);
+			let mini_bitmap = CreateCompatibleBitmap(mini_screen, mini_width, mini_height);
+			ReleaseDC(0, mini_screen);
+			if mini_dc != 0 && mini_bitmap != 0 {
+				SelectObject(mini_dc, mini_bitmap);
+				SetStretchBltMode(mini_dc, HALFTONE);
+				StretchBlt(
+					mini_dc, 0, 0, mini_width, mini_height, dc, 0, 0, width, height, SRCCOPY,
+				);
+			}
+
 			Some(Wallpaper {
 				dc,
 				bitmap,
+				mini_dc,
+				mini_bitmap,
 				path: path.to_string(),
 				width,
 				height,
@@ -209,9 +260,62 @@ impl Wallpaper {
 		}
 	}
 
-	/// Draw the wallpaper into `rect` using "fill" semantics (cover, centred)
-	/// and the given constant opacity.
-	pub fn draw(&self, dest: HDC, rect: Rect, alpha: f64) {
+	/// Fast variant for the growing dive card: nearest-neighbour scaling keeps
+	/// the per-frame cost low while the card is covering a large area.
+	pub fn draw_fast(&self, dest: HDC, rect: Rect) {
+		let (dx, dy, right, bottom) = rect.to_i32();
+		let dw = (right - dx).max(1);
+		let dh = (bottom - dy).max(1);
+		let src_aspect = self.width as f64 / self.height.max(1) as f64;
+		let dst_aspect = dw as f64 / dh as f64;
+		let (sx, sy, sw, sh) = if src_aspect > dst_aspect {
+			let sw = (self.height as f64 * dst_aspect).round().max(1.0) as i32;
+			((self.width - sw) / 2, 0, sw.min(self.width), self.height)
+		} else {
+			let sh = (self.width as f64 / dst_aspect).round().max(1.0) as i32;
+			(0, (self.height - sh) / 2, self.width, sh.min(self.height))
+		};
+
+		unsafe {
+			SetStretchBltMode(dest, 3); // COLORONCOLOR
+			let mut previous = POINT::default();
+			SetBrushOrgEx(dest, 0, 0, &mut previous);
+			StretchBlt(dest, dx, dy, dw, dh, self.dc, sx, sy, sw, sh, SRCCOPY);
+		}
+	}
+
+	/// Small-copy variant used by the desktop miniatures and their hover state.
+	pub fn draw_mini(&self, dest: HDC, rect: Rect) {
+		if self.mini_dc == 0 || self.mini_bitmap == 0 {
+			self.draw(dest, rect);
+			return;
+		}
+		let (dx, dy, right, bottom) = rect.to_i32();
+		let dw = (right - dx).max(1);
+		let dh = (bottom - dy).max(1);
+		let mw = (self.width / 4).max(1);
+		let mh = (self.height / 4).max(1);
+
+		let src_aspect = mw as f64 / mh.max(1) as f64;
+		let dst_aspect = dw as f64 / dh as f64;
+		let (sx, sy, sw, sh) = if src_aspect > dst_aspect {
+			let sw = (mh as f64 * dst_aspect).round().max(1.0) as i32;
+			((mw - sw) / 2, 0, sw.min(mw), mh)
+		} else {
+			let sh = (mw as f64 / dst_aspect).round().max(1.0) as i32;
+			(0, (mh - sh) / 2, mw, sh.min(mh))
+		};
+
+		unsafe {
+			SetStretchBltMode(dest, HALFTONE);
+			let mut previous = POINT::default();
+			SetBrushOrgEx(dest, 0, 0, &mut previous);
+			StretchBlt(dest, dx, dy, dw, dh, self.mini_dc, sx, sy, sw, sh, SRCCOPY);
+		}
+	}
+
+	/// Draw the wallpaper into `rect` using "fill" semantics (cover, centred).
+	pub fn draw(&self, dest: HDC, rect: Rect) {
 		let (dx, dy, right, bottom) = rect.to_i32();
 		let dw = (right - dx).max(1);
 		let dh = (bottom - dy).max(1);
@@ -226,16 +330,14 @@ impl Wallpaper {
 			(0, (self.height - sh) / 2, self.width, sh.min(self.height))
 		};
 
-		let blend = BlendFunction {
-			blend_op: 0,
-			blend_flags: 0,
-			source_constant_alpha: (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
-			alpha_format: 0,
-		};
 		unsafe {
-			let ok = AlphaBlend(dest, dx, dy, dw, dh, self.dc, sx, sy, sw, sh, blend);
-			if ok == 0 {
-				crate::ui::debug_log("wallpaper: AlphaBlend failed");
+			if sw == self.width && sh == self.height && dw == self.width && dh == self.height {
+				BitBlt(dest, dx, dy, dw, dh, self.dc, 0, 0, SRCCOPY);
+			} else {
+				SetStretchBltMode(dest, HALFTONE);
+				let mut previous = POINT::default();
+				SetBrushOrgEx(dest, 0, 0, &mut previous);
+				StretchBlt(dest, dx, dy, dw, dh, self.dc, sx, sy, sw, sh, SRCCOPY);
 			}
 		}
 	}
@@ -248,6 +350,12 @@ impl Drop for Wallpaper {
 			// object itself can be freed.
 			DeleteDC(self.dc);
 			DeleteObject(self.bitmap);
+			if self.mini_dc != 0 {
+				DeleteDC(self.mini_dc);
+			}
+			if self.mini_bitmap != 0 {
+				DeleteObject(self.mini_bitmap);
+			}
 		}
 	}
 }
