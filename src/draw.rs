@@ -199,6 +199,14 @@ impl Canvas {
 		}
 	}
 
+
+	/// Like `text`, with a one pixel dark shadow so labels stay readable over a
+	/// bright wallpaper.
+	pub fn text_shadow(&self, font: HFONT, r: Rect, text: &str, color: u32, flags: u32) {
+		self.text(font, r.translate(1.0, 1.0), text, rgb(4, 4, 6), flags);
+		self.text(font, r, text, color, flags);
+	}
+
 	pub fn icon(&self, icon: HICON, r: Rect) {
 		if icon == 0 {
 			return;

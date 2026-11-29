@@ -24,6 +24,7 @@ pub type WPARAM = usize;
 pub type LPARAM = isize;
 pub type HRESULT = i32;
 pub type LPCWSTR = *const u16;
+pub type LPWSTR = *mut u16;
 pub type LPVOID = *mut c_void;
 
 pub type WNDPROC = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
@@ -554,6 +555,7 @@ extern "system" {
 	pub fn GetDC(hwnd: HWND) -> HDC;
 	pub fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
 	pub fn GetSystemMetrics(index: i32) -> i32;
+	pub fn ExpandEnvironmentStringsW(src: LPCWSTR, dst: LPWSTR, size: u32) -> u32;
 }
 
 #[link(name = "gdi32")]

@@ -9,6 +9,7 @@ mod thumbs;
 mod topwin;
 mod ui;
 mod util;
+mod wallpaper;
 
 use ffi::*;
 use util::wide;

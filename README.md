@@ -12,6 +12,11 @@ and shows every top-level window as a **live DWM thumbnail**:
 
 * Thumbnails start **exactly where their windows are**, at their real size and
   with the same stacking order.
+* Every preview uses the desktop's **wallpaper** — the main view and each
+  left-hand miniature. Per-desktop wallpapers are used where Windows stores
+  one, otherwise the current wallpaper. It is dimmed while the overlay is up so
+  thumbnails and labels stay readable, and brightens back to full during the
+  exit/dive so the hand-off to the real desktop is seamless.
 * They then animate (ease-in/ease-out) into a packed layout that satisfies, in
   priority order:
   1. every thumbnail is fully visible and nothing overlaps;
@@ -53,7 +58,7 @@ cargo build --release
 .\build.ps1
 ```
 
-The result is one self-contained executable (~460 KB). `.cargo/config.toml`
+The result is one self-contained executable (~490 KB). `.cargo/config.toml`
 enables the static CRT, so the exe needs no redistributable and no DLLs of its
 own; it only imports DLLs that ship with Windows.
 
@@ -129,6 +134,11 @@ screen while every window thumbnail inside it moves to that window's real
 rectangle, both driven by the same cubic ease-in/ease-out. The instant desktop
 switch at the end reveals the real windows exactly where the thumbnails landed.
 
+Wallpapers are decoded once per desktop with GDI+ and blitted with
+`AlphaBlend`. They are dimmed while the overlay is up and the dimming is lifted
+during the exit and the dive, so the last frame before the overlay disappears
+matches the real desktop behind it.
+
 ## Virtual desktops
 
 * Window membership comes from the documented `IVirtualDesktopManager` COM
@@ -178,6 +188,9 @@ switch at the end reveals the real windows exactly where the thumbnails landed.
 * Instant desktop switching relies on an internal shell COM interface. It is
   version-gated and validated, with a keyboard-shortcut fallback, but a future
   Windows update could still break it (the app then uses the fallback).
+* Wallpapers are drawn with "fill" (cover) semantics; tiled, centred or
+  spanning layouts and animated wallpapers are approximated. A desktop without
+  its own wallpaper entry falls back to the current user wallpaper.
 * There is no desktop-creation UI or drag-and-drop; this is a switcher, not a
   replacement for the shell's Task View.
 
@@ -193,6 +206,7 @@ switch at the end reveals the real windows exactly where the thumbnails landed.
 | `src/topwin.rs` | top-level window enumeration and filtering |
 | `src/thumbs.rs` | DWM thumbnails and the capture fallback |
 | `src/draw.rs` | GDI canvas, colours, fonts |
+| `src/wallpaper.rs` | GDI+ wallpaper loading and `AlphaBlend` drawing |
 | `src/util.rs` | `Rect`, `GUID`, easing and colour helpers |
 
 ## Development

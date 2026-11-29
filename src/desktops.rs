@@ -352,6 +352,26 @@ impl Desktops {
 		self.instant.is_some()
 	}
 
+	/// Wallpaper for a desktop. Windows 11 stores per-desktop wallpapers in the
+	/// desktop's registry key; when a desktop has none (the common case) the
+	/// current user wallpaper is used.
+	pub fn wallpaper_path(&self, index: usize) -> Option<String> {
+		let desktop = self.list.get(index)?;
+		let key = format!("{VD_DESKTOPS_KEY}\\{}", desktop.id.registry_string());
+		if let Some(path) = read_string(&key, "Wallpaper") {
+			let path = expand_env(path.trim());
+			if is_file(&path) {
+				return Some(path);
+			}
+		}
+		let path = expand_env(read_string("Control Panel\\Desktop", "Wallpaper")?.trim());
+		if is_file(&path) {
+			Some(path)
+		} else {
+			None
+		}
+	}
+
 	/// Returns (desktop index if it is one we know about, is on current desktop).
 	/// Unknown desktop ids are treated as pinned windows and shown everywhere.
 	pub fn classify(&self, hwnd: HWND) -> (Option<usize>, bool) {
@@ -436,6 +456,26 @@ impl Desktops {
 
 fn current_desktop_id() -> Option<GUID> {
 	read_value(VD_KEY, "CurrentVirtualDesktop").and_then(|(_, b)| GUID::from_bytes(&b))
+}
+
+fn is_file(path: &str) -> bool {
+	!path.is_empty() && std::path::Path::new(path).is_file()
+}
+
+fn expand_env(value: &str) -> String {
+	if !value.contains('%') {
+		return value.to_string();
+	}
+	unsafe {
+		let src = wide(value);
+		let mut buf = vec![0u16; 2048];
+		let n = ExpandEnvironmentStringsW(src.as_ptr(), buf.as_mut_ptr(), buf.len() as u32);
+		if n > 0 && n as usize <= buf.len() {
+			from_wide(&buf[..(n as usize).saturating_sub(1)])
+		} else {
+			value.to_string()
+		}
+	}
 }
 
 fn send_win_ctrl(vk: u8) {

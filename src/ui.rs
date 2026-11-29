@@ -9,7 +9,13 @@ use crate::ffi::*;
 use crate::layout::{self, Item};
 use crate::thumbs::{self, Capture};
 use crate::topwin::{self, WinInfo};
+use crate::wallpaper::Wallpaper;
 use crate::util::{ease_in_out, wide, Rect};
+
+/// How strongly the wallpaper shows through the overlay background.
+const BG_DIM: f64 = 0.7;
+/// Distinct wallpaper images kept in memory at once.
+const MAX_WALLPAPERS: usize = 8;
 
 pub struct Settings {
 	pub duration_ms: f64,
@@ -198,6 +204,10 @@ pub struct App {
 	quit: bool,
 	duration_ms: f64,
 	gap: f64,
+	wallpapers: Vec<Wallpaper>,
+	wallpaper_for: Vec<Option<usize>>,
+	bg_alpha: f64,
+	bg_prev: Option<usize>,
 }
 
 pub fn run(settings: Settings) -> Result<(), String> {
@@ -264,7 +274,14 @@ pub fn run(settings: Settings) -> Result<(), String> {
 		dpi = 96.0;
 	}
 
-	let mut app = Box::new(App::new(hwnd, screen, dpi, &settings));
+	let gdiplus = crate::wallpaper::Gdiplus::start();
+	let mut app = Box::new(App::new(
+		hwnd,
+		screen,
+		dpi,
+		&settings,
+		gdiplus.is_some(),
+	));
 	unsafe {
 		SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *app as *mut App as isize);
 		ShowWindow(hwnd, SW_SHOW);
@@ -299,7 +316,13 @@ pub fn run(settings: Settings) -> Result<(), String> {
 }
 
 impl App {
-	fn new(hwnd: HWND, screen: Rect, dpi: f64, settings: &Settings) -> App {
+	fn new(
+		hwnd: HWND,
+		screen: Rect,
+		dpi: f64,
+		settings: &Settings,
+		can_load_wallpaper: bool,
+	) -> App {
 		let geo = geometry(screen, dpi, settings.strip_w);
 		let (strip, container) = (geo.strip, geo.container);
 
@@ -313,6 +336,7 @@ impl App {
 			. min(desktops.list.len().saturating_sub(1))
 		);
 
+		let desktop_count = desktops.list.len();
 		let mut app = App {
 			hwnd,
 			screen,
@@ -333,7 +357,12 @@ impl App {
 			quit: false,
 			duration_ms: settings.duration_ms.max(60.0),
 			gap: settings.gap * dpi / 96.0,
+			wallpapers: Vec::new(),
+			wallpaper_for: vec![None; desktop_count],
+			bg_alpha: BG_DIM,
+			bg_prev: None,
 		};
+		app.load_wallpapers(can_load_wallpaper);
 		app.rebuild_minis();
 		app.rebuild_view(false, settings.hold_ms);
 		app
@@ -626,6 +655,8 @@ impl App {
 		self.hover_thumb = None;
 		self.hover_mini = None;
 		self.hover_card = None;
+		self.bg_alpha = BG_DIM;
+		self.bg_prev = None;
 
 		let target = Activate {
 			hwnd: win.hwnd,
@@ -654,7 +685,55 @@ impl App {
 		true
 	}
 
+	fn load_wallpapers(&mut self, enabled: bool) {
+		if !enabled {
+			return;
+		}
+		let max_w = self.screen.w() as i32;
+		let max_h = self.screen.h() as i32;
+		for i in 0..self.desktops.list.len() {
+			let Some(path) = self.desktops.wallpaper_path(i) else {
+				continue;
+			};
+			if let Some(existing) = self.wallpapers.iter().position(|w| w.path == path) {
+				self.wallpaper_for[i] = Some(existing);
+				continue;
+			}
+			if self.wallpapers.len() >= MAX_WALLPAPERS {
+				continue;
+			}
+			if let Some(wallpaper) = Wallpaper::load(&path, max_w, max_h) {
+				self.wallpaper_for[i] = Some(self.wallpapers.len());
+				self.wallpapers.push(wallpaper);
+			} else {
+				debug_log(&format!("wallpaper failed to load: {path}"));
+			}
+		}
+		debug_log(&format!(
+			"wallpapers: {} image(s) for {} desktop(s)",
+			self.wallpapers.len(),
+			self.desktops.list.len()
+		));
+	}
+
+	fn draw_wallpaper(&self, c: &Canvas, desktop: usize, rect: Rect, alpha: f64) {
+		if alpha <= 0.01 || rect.w() < 2.0 || rect.h() < 2.0 {
+			return;
+		}
+		let Some(index) = self.wallpaper_for.get(desktop).copied().flatten() else {
+			return;
+		};
+		let Some(wallpaper) = self.wallpapers.get(index) else {
+			return;
+		};
+		wallpaper.draw(c.hdc, c.client(rect), alpha);
+	}
+
 	fn rebuild_view(&mut self, fade_in: bool, hold_ms: f64) {
+		if !fade_in {
+			self.bg_prev = None;
+			self.bg_alpha = BG_DIM;
+		}
 		self.thumbs.clear();
 		self.hover_thumb = None;
 
@@ -750,7 +829,10 @@ impl App {
 		if idx == self.view || idx >= self.desktops.list.len() || self.exit_started() {
 			return;
 		}
+		let previous = self.view;
 		self.view = idx;
+		self.bg_prev = Some(previous);
+		self.bg_alpha = 0.0;
 		self.rebuild_view(true, 0.0);
 	}
 
@@ -832,6 +914,8 @@ impl App {
 	/// keep on top (if any); `target` is the window to focus when it ends.
 	fn start_exit(&mut self, chosen: Option<usize>, target: Option<Activate>, factor: f64) {
 		self.hide_minis();
+		self.bg_alpha = BG_DIM;
+		self.bg_prev = None;
 		self.hover_thumb = None;
 
 		let from: Vec<Rect> = self.thumbs.iter().map(|t| t.cur).collect();
@@ -990,6 +1074,19 @@ impl App {
 		} else {
 			1.0
 		};
+		if anim.kind == Kind::Intro {
+			if anim.fade_in {
+				self.bg_alpha = BG_DIM * fade;
+				if fade >= 1.0 {
+					self.bg_prev = None;
+				}
+			} else {
+				self.bg_alpha = BG_DIM;
+			}
+		} else {
+			self.bg_alpha = BG_DIM + (1.0 - BG_DIM) * e;
+			self.bg_prev = None;
+		}
 
 		let (ox, oy) = (self.screen.left, self.screen.top);
 		for (i, th) in self.thumbs.iter_mut().enumerate() {
@@ -1033,6 +1130,7 @@ impl App {
 			(elapsed / dive.dur).clamp(0.0, 1.0)
 		};
 		let e = ease_in_out(t);
+		self.bg_alpha = BG_DIM + (1.0 - BG_DIM) * e;
 		dive.progress = t;
 		dive.card = Rect::lerp(dive.card_from, dive.card_to, e);
 
@@ -1236,6 +1334,13 @@ impl App {
 			origin: (self.screen.left, self.screen.top),
 		};
 		c.fill(self.screen, THEME.bg);
+		if self.dive.is_none() {
+			if let Some(previous) = self.bg_prev {
+				let alpha = (BG_DIM - self.bg_alpha).max(0.0);
+				self.draw_wallpaper(&c, previous, self.screen, alpha);
+			}
+			self.draw_wallpaper(&c, self.view, self.screen, self.bg_alpha);
+		}
 
 		if self.dive.is_some() {
 			self.paint_dive(&c);
@@ -1264,6 +1369,7 @@ impl App {
 		};
 		let s = self.dpi / 96.0;
 		c.fill_round(dive.card, 5.0 * s, THEME.bg);
+		self.draw_wallpaper(c, dive.desktop, dive.card, self.bg_alpha);
 
 		if let Some(mini) = self.minis.get(dive.desktop) {
 			for (i, thumb) in mini.thumbs.iter().enumerate() {
@@ -1391,6 +1497,7 @@ impl App {
 
 			// The miniature itself: a scaled copy of the desktop's layout.
 			c.fill_round(m.card, 5.0 * s, THEME.bg);
+			self.draw_wallpaper(c, m.desktop, m.card.inset(1.0 * s), BG_DIM);
 			for (ti, t) in m.thumbs.iter().enumerate() {
 				if let Some(cap) = &t.capture {
 					cap.draw(c.hdc, c.client(t.rect));
@@ -1414,7 +1521,7 @@ impl App {
 				}
 			}
 			if m.thumbs.is_empty() {
-				c.text(
+				c.text_shadow(
 					self.fonts.small,
 					Rect::new(
 						m.card.left,
@@ -1481,7 +1588,7 @@ impl App {
 			4.0 * s,
 			THEME.accent,
 		);
-		c.text(
+		c.text_shadow(
 			self.fonts.name,
 			Rect::new(left + 16.0 * s, top, right, top + h),
 			&self.desktops.list[self.view].name,
@@ -1489,7 +1596,7 @@ impl App {
 			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
 		);
 		let count = self.win_count(self.view);
-		c.text(
+		c.text_shadow(
 			self.fonts.small,
 			Rect::new(left, top, right, top + h),
 			&plural(count),
@@ -1501,14 +1608,14 @@ impl App {
 	fn paint_empty(&self, c: &Canvas) {
 		let s = self.dpi / 96.0;
 		let cy = self.container.center().1;
-		c.text(
+		c.text_shadow(
 			self.fonts.name,
 			Rect::new(self.container.left, cy - 30.0 * s, self.container.right, cy),
 			"No windows on this desktop",
 			THEME.dim,
 			DT_CENTER | DT_VCENTER | DT_SINGLELINE,
 		);
-		c.text(
+		c.text_shadow(
 			self.fonts.small,
 			Rect::new(self.container.left, cy, self.container.right, cy + 24.0 * s),
 			"Scroll to another desktop, or press Esc to close",
@@ -1550,7 +1657,7 @@ impl App {
 					);
 					x += icon_size + 6.0 * s;
 				}
-				c.text(
+				c.text_shadow(
 					self.fonts.small,
 					Rect::new(x, lr.top, lr.right, lr.bottom),
 					&t.win.title,
