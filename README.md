@@ -38,8 +38,9 @@ tray menu. The overlay shows every top-level window as a **live DWM thumbnail**:
   screen** while its window thumbnails fly to their real positions, then that
   desktop is switched to instantly and the window is focused in one go.
 * **Clicking a thumbnail** reverses the animation (the clicked thumbnail is
-  raised to the top of the z-order), then the app exits and the corresponding
-  window is focused - switching virtual desktops first if necessary. Minimised windows are restored. When the chosen window
+  raised above the other windows, which keep their normal stacking), then the
+  app exits and the corresponding window is focused - switching virtual
+  desktops first if necessary. Minimised windows are restored. When the chosen window
   lives on another virtual desktop, the desktop switch happens **instantly**
   just as the animation lands, so the thumbnails turn into the real windows
   with no separate desktop-slide transition in between.
@@ -168,11 +169,22 @@ the few moving thumbnail borders and titles (about 7 ms for a dozen windows on a
 single `BitBlt` followed by `GdiFlush()` and `DwmFlush()`.
 
 The opening animation also slides the **desktop strip in from the left edge**,
-with the live thumbnails inside it, and pushes a **snapshot of the taskbar**
-(taken just before the overlay covers it) down off the screen. The reverse
-animation mirrors both: the strip leaves to the left while the taskbar rises
-back into its real place, so the hand-off when the overlay disappears is exact.
-A view switch (wheel / arrow keys) does not repeat those slides.
+with the live thumbnails inside it, and pushes the **taskbar** down off the
+screen. The reverse animation mirrors both: the strip leaves to the left while
+the taskbar rises back into its real place, so the hand-off when the overlay
+disappears is exact. A view switch (wheel / arrow keys) does not repeat those
+slides.
+
+Both animations keep the real stacking order. Window thumbnails are registered
+bottom first from the window z-order, and the taskbar is registered at the same
+place in that stack as the real bar: above normal windows, below anything that
+covers it (a topmost fullscreen game, for instance). The bar itself is a still
+captured just before the overlay appears, painted by a helper window that the
+overlay thumbnails - a live thumbnail of the taskbar is not usable, because the
+shell hides the bar once a fullscreen window is up and the thumbnail then renders
+nothing. In the closing animation the clicked window is raised above the other
+windows (but the taskbar keeps its place), so the selection stays visible while
+everything flies back.
 
 Clicking a window inside a *miniature* of another desktop uses a dedicated
 "dive" transition: the card grows from its place in the strip to the full

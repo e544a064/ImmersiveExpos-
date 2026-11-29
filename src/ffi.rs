@@ -507,6 +507,7 @@ pub const SWP_NOACTIVATE: u32 = 0x0010;
 
 pub const SW_HIDE: i32 = 0;
 pub const SW_SHOW: i32 = 5;
+pub const SW_SHOWNOACTIVATE: i32 = 4;
 pub const SW_SHOWNORMAL: i32 = 1;
 pub const SW_RESTORE: i32 = 9;
 

@@ -185,19 +185,46 @@ impl Drop for StripLayer {
 	}
 }
 
-/// A still of the taskbar taken just before the overlay appears, so the bar can
-/// slide away (and come back) instead of popping out of existence.
-struct TaskbarSnap {
+/// Pixels of the captured taskbar, painted by the helper window below.
+struct TaskbarGfx {
 	dc: HDC,
 	bitmap: HBITMAP,
-	rect: Rect,
 }
 
-impl Drop for TaskbarSnap {
+impl Drop for TaskbarGfx {
 	fn drop(&mut self) {
 		unsafe {
 			DeleteDC(self.dc);
 			DeleteObject(self.bitmap);
+		}
+	}
+}
+
+/// The taskbar of the overlaid monitor. A still is painted into a helper window
+/// (behind the overlay) and shown as one more DWM thumbnail, so the bar keeps
+/// its real stacking order - above normal windows, below a topmost game - while
+/// it slides out of the way and back. A live thumbnail of the taskbar itself is
+/// not usable: the shell hides the bar while a fullscreen window is up, and the
+/// thumbnail then renders nothing.
+struct Taskbar {
+	/// The real taskbar, only used to find its z-order position.
+	source: HWND,
+	/// The helper window that paints the still.
+	hwnd: HWND,
+	rect: Rect,
+	thumb: Option<HTHUMBNAIL>,
+	/// Kept alive for its Drop; the helper window paints from it.
+	_gfx: Box<TaskbarGfx>,
+}
+
+impl Drop for Taskbar {
+	fn drop(&mut self) {
+		unsafe {
+			if let Some(h) = self.thumb.take() {
+				thumbs::unregister(h);
+			}
+			SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+			DestroyWindow(self.hwnd);
 		}
 	}
 }
@@ -312,7 +339,10 @@ pub struct App {
 	/// miniatures added or removed).
 	scene_rev: u64,
 	strip_layer: Option<StripLayer>,
-	taskbar: Option<TaskbarSnap>,
+	taskbar: Option<Taskbar>,
+	/// Windows that were above the taskbar when the overlay opened (usually
+	/// just topmost ones); the taskbar thumbnail is inserted below them.
+	taskbar_above: Vec<HWND>,
 	/// Horizontal offset of the strip and vertical offset of the taskbar
 	/// snapshot, both driven by the intro/exit animation.
 	strip_dx: f64,
@@ -357,9 +387,10 @@ pub fn run(settings: Settings) -> Result<(), String> {
 		lpszClassName: class_name.as_ptr(),
 		..Default::default()
 	};
-	if unsafe { RegisterClassExW(&wc) } == 0
+	if (
+		unsafe { RegisterClassExW(&wc) } == 0
 		&& unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS
-	{
+	) {
 		return Err("RegisterClassExW failed".into());
 	}
 
@@ -489,13 +520,22 @@ impl App {
 			scene_rev: 0,
 			strip_layer: None,
 			taskbar: None,
+			taskbar_above: Vec::new(),
 			strip_dx: 0.0,
 			taskbar_dy: 0.0,
 			mini_dx: 0.0,
 		};
 		app.load_wallpapers(can_load_wallpaper);
-		// The screen still shows the real taskbar here: the window is not up yet.
-		app.taskbar = capture_taskbar(screen);
+		if let Some(taskbar) = capture_taskbar(screen) {
+			app.taskbar_above = (
+				z_order()
+				. iter()
+				. take_while(|hwnd| **hwnd != taskbar.source)
+				. copied()
+				. collect()
+			);
+			app.taskbar = Some(taskbar);
+		}
 		app.strip_dx = -(app.strip.w() + STRIP_SLIDE_EXTRA);
 		app.mini_dx = app.strip_dx.round();
 		app.rebuild_minis();
@@ -737,13 +777,7 @@ impl App {
 			iconic: win.iconic,
 		};
 
-		let mut chosen = self.thumbs.iter().position(|t| t.win.hwnd == win.hwnd);
-		if let Some(i) = chosen {
-			let t = self.thumbs.remove(i);
-			self.thumbs.push(t);
-			chosen = Some(self.thumbs.len() - 1);
-			self.reorder_thumbnails();
-		}
+		let chosen = self.thumbs.iter().position(|t| t.win.hwnd == win.hwnd);
 		if !self.can_animate_exit(Some(target)) {
 			self.finish_now(Some(target));
 			return;
@@ -961,17 +995,10 @@ impl App {
 				// DWM does not render a live thumbnail for minimised windows,
 				// so use a snapshot instead.
 				t.capture = Capture::grab(w.hwnd);
-			} else {
-				t.dwm = thumbs::register(self.hwnd, w.hwnd);
-				if t.dwm.is_none() {
-					t.capture = Capture::grab(w.hwnd);
-				}
-			}
-			if let Some(h) = t.dwm {
-				thumbs::apply(h, self.to_client(start), if fade_in { 0 } else { 255 });
 			}
 			self.thumbs.push(t);
 		}
+		self.restack_thumbnails(None, if fade_in { 0 } else { 255 });
 
 		let from: Vec<Rect> = self.thumbs.iter().map(|t| t.start).collect();
 		let to: Vec<Rect> = self.thumbs.iter().map(|t| t.target).collect();
@@ -1016,18 +1043,12 @@ impl App {
 		let mut chosen = chosen;
 		let mut target = None;
 		if let Some(i) = chosen {
-			if i < self.thumbs.len() {
-				let t = self.thumbs.remove(i);
-				self.thumbs.push(t);
-				chosen = Some(self.thumbs.len() - 1);
-				self.reorder_thumbnails();
-				if let Some(t) = self.thumbs.last() {
-					target = Some(Activate {
-						hwnd: t.win.hwnd,
-						desktop: t.win.desktop,
-						iconic: t.win.iconic,
-					});
-				}
+			if let Some(t) = self.thumbs.get(i) {
+				target = Some(Activate {
+					hwnd: t.win.hwnd,
+					desktop: t.win.desktop,
+					iconic: t.win.iconic,
+				});
 			} else {
 				chosen = None;
 			}
@@ -1071,6 +1092,7 @@ impl App {
 		self.hover_thumb = None;
 		self.hover_mini = None;
 		self.hover_card = None;
+		self.taskbar = None;
 		// Hide before switching so the shell's own desktop transition is the
 		// only animation the user sees.
 		unsafe {
@@ -1083,6 +1105,10 @@ impl App {
 	/// keep on top (if any); `target` is the window to focus when it ends.
 	fn start_exit(&mut self, chosen: Option<usize>, target: Option<Activate>, factor: f64) {
 		self.hover_thumb = None;
+
+		// Put the chosen thumbnail on top for the reverse animation, while the
+		// taskbar keeps its real place in the stack.
+		self.restack_thumbnails(chosen, 255);
 
 		let from: Vec<Rect> = self.thumbs.iter().map(|t| t.cur).collect();
 		let to: Vec<Rect> = self.thumbs.iter().map(|t| t.start).collect();
@@ -1105,26 +1131,6 @@ impl App {
 		self.invalidate();
 	}
 
-	/// Re-register every DWM thumbnail in vec order so the chosen one (now at
-	/// the end) ends up on top of the stack.
-	fn reorder_thumbnails(&mut self) {
-		for t in self.thumbs.iter_mut() {
-			if let Some(h) = t.dwm.take() {
-				thumbs::unregister(h);
-			}
-		}
-		for t in self.thumbs.iter_mut() {
-			if t.capture.is_none() {
-				t.dwm = thumbs::register(self.hwnd, t.win.hwnd);
-			}
-		}
-		for t in self.thumbs.iter() {
-			if let Some(h) = t.dwm {
-				thumbs::apply(h, self.to_client(t.cur), 255);
-			}
-		}
-	}
-
 	fn complete_exit(&mut self, target: Option<Activate>) {
 		debug_log(&format!(
 			"complete_exit target={:?}",
@@ -1135,6 +1141,7 @@ impl App {
 		// Focus before hiding: our process is still the foreground process, so
 		// the foreground lock allows the switch.
 		self.activate_target(target);
+		self.taskbar = None;
 		unsafe {
 			ShowWindow(self.hwnd, SW_HIDE);
 		}
@@ -1185,7 +1192,7 @@ impl App {
 					if msg.message == WM_QUIT {
 						return msg.wParam as i32;
 					}
-					if msg.message == WM_PAINT {
+					if msg.message == WM_PAINT && unsafe { msg.hwnd == (*ptr).hwnd } {
 						// The newest frame is painted by UpdateWindow below;
 						// painting here too would double the per-frame cost.
 						unsafe {
@@ -1267,6 +1274,7 @@ impl App {
 				}
 			}
 			self.sync_mini_offset();
+			self.apply_taskbar();
 		}
 
 		let (ox, oy) = (self.screen.left, self.screen.top);
@@ -1295,6 +1303,7 @@ impl App {
 			self.strip_dx = 0.0;
 			self.taskbar_dy = self.taskbar_height();
 			self.sync_mini_offset();
+			self.apply_taskbar();
 		} else {
 			self.anim = Some(anim);
 		}
@@ -1346,6 +1355,7 @@ impl App {
 			mini.thumbs.clear();
 		}
 		self.dive = None;
+		self.taskbar = None;
 		unsafe {
 			ShowWindow(self.hwnd, SW_HIDE);
 		}
@@ -1479,6 +1489,114 @@ impl App {
 
 	fn taskbar_height(&self) -> f64 {
 		self.taskbar.as_ref().map(|t| t.rect.h()).unwrap_or(0.0)
+	}
+
+	/// Register the window thumbnails and the taskbar bottom first, in the real
+	/// z-order, with the taskbar where the real bar sits. `front` is a thumbnail
+	/// raised above the rest (the window picked in the reverse animation);
+	/// `opacity` is the initial DWM thumbnail opacity.
+	fn restack_thumbnails(&mut self, front: Option<usize>, opacity: u8) {
+		for t in self.thumbs.iter_mut() {
+			if let Some(h) = t.dwm.take() {
+				thumbs::unregister(h);
+			}
+		}
+		if let Some(tb) = &mut self.taskbar {
+			if let Some(h) = tb.thumb.take() {
+				thumbs::unregister(h);
+			}
+		}
+
+		let taskbar_at = self.taskbar.as_ref().map(|_| {
+			self.thumbs
+				. iter()
+				.enumerate()
+				.filter(|(i, t)| Some(*i) != front && !self.taskbar_above.contains(&t.win.hwnd))
+				.count()
+		});
+
+		let mut sequence: Vec<Option<usize>> = Vec::with_capacity(self.thumbs.len() + 1);
+		for i in 0..self.thumbs.len() {
+			if Some(i) == front {
+				continue;
+			}
+			if Some(sequence.len()) == taskbar_at {
+				sequence.push(None);
+			}
+			sequence.push(Some(i));
+		}
+		if taskbar_at.is_some() && !sequence.iter().any(|item| item.is_none()) {
+			sequence.push(None);
+		}
+		if let Some(i) = front {
+			sequence.push(Some(i));
+		}
+
+		for item in sequence {
+			match item {
+				None => self.register_taskbar_thumb(),
+				Some(i) => {
+					let client = self.to_client(self.thumbs[i].cur);
+					let t = &mut self.thumbs[i];
+					if t.capture.is_none() {
+						t.dwm = thumbs::register(self.hwnd, t.win.hwnd);
+						if t.dwm.is_none() {
+							t.capture = Capture::grab(t.win.hwnd);
+						}
+					}
+					if let Some(h) = t.dwm {
+						thumbs::apply(h, client, opacity);
+					}
+				}
+			}
+		}
+
+		if self.taskbar.is_some() {
+			debug_log(&format!(
+				"thumbnails: {} windows, taskbar inserted at {}/{} ({} windows above it)",
+				self.thumbs.len(),
+				taskbar_at.unwrap_or(usize::MAX).min(self.thumbs.len()),
+				self.thumbs.len(),
+				self.taskbar_above.len()
+			));
+		}
+	}
+
+	/// (Re)register the taskbar thumbnail at the current slide offset.
+	fn register_taskbar_thumb(&mut self) {
+		let Some(tb) = &self.taskbar else {
+			return;
+		};
+		let old = tb.thumb;
+		let hwnd = tb.hwnd;
+		let rect = self.to_client(tb.rect.translate(0.0, self.taskbar_dy));
+		if let Some(h) = old {
+			thumbs::unregister(h);
+		}
+		let thumb = thumbs::register(self.hwnd, hwnd);
+		if let Some(h) = thumb {
+			thumbs::apply(h, rect, 255);
+		} else {
+			debug_log("could not register the taskbar thumbnail");
+		}
+		if let Some(tb) = &mut self.taskbar {
+			tb.thumb = thumb;
+		}
+	}
+
+	/// Move the taskbar thumbnail with the animation.
+	fn apply_taskbar(&self) {
+		let Some(tb) = &self.taskbar else {
+			return;
+		};
+		let Some(h) = tb.thumb else {
+			return;
+		};
+		thumbs::apply(
+			h,
+			self.to_client(tb.rect.translate(0.0, self.taskbar_dy)),
+			255,
+		);
 	}
 
 	/// Keep the miniature thumbnails glued to the sliding strip.
@@ -1748,29 +1866,15 @@ impl App {
 				}
 			}
 
+			let front = self.anim.as_ref().and_then(|a| a.chosen);
 			for i in 0..self.thumbs.len() {
-				self.paint_thumb(&c, i);
+				if Some(i) != front {
+					self.paint_thumb(&c, i);
+				}
 			}
-
-			// The real taskbar sits on top of the overlay while it slides away
-			// at the start of the animation, and slides back in at the end.
-			if let Some(tb) = &self.taskbar {
-				let dy = self.taskbar_dy.round() as i32;
-				let h = tb.rect.h().round() as i32;
-				if dy < h {
-					unsafe {
-						BitBlt(
-							target,
-							(tb.rect.left - ox).round() as i32,
-							(tb.rect.top - oy).round() as i32 + dy,
-							tb.rect.w().round() as i32,
-							h,
-							tb.dc,
-							0,
-							0,
-							SRCCOPY,
-						);
-					}
+			if let Some(i) = front {
+				if i < self.thumbs.len() {
+					self.paint_thumb(&c, i);
 				}
 			}
 		}
@@ -2127,13 +2231,12 @@ impl App {
 	}
 }
 
-/// Copy the taskbar that belongs to `screen`. Called before the overlay window
-/// becomes visible, so the bitmap holds the real bar; it is then drawn sliding
-/// out and back in with the animation.
-fn capture_taskbar(screen: Rect) -> Option<TaskbarSnap> {
+/// Capture the taskbar of `screen` into a helper window that the overlay can
+/// thumbnail, so the bar keeps its real place in the stacking order.
+fn capture_taskbar(screen: Rect) -> Option<Taskbar> {
 	struct Search {
 		screen: Rect,
-		best: Option<Rect>,
+		best: Option<(HWND, Rect)>,
 		area: f64,
 	}
 
@@ -2165,7 +2268,7 @@ fn capture_taskbar(screen: Rect) -> Option<TaskbarSnap> {
 		let area = visible.area();
 		if area > search.area {
 			search.area = area;
-			search.best = Some(visible);
+			search.best = Some((hwnd, visible));
 		}
 		1
 	}
@@ -2178,12 +2281,12 @@ fn capture_taskbar(screen: Rect) -> Option<TaskbarSnap> {
 	unsafe {
 		EnumWindows(visit, &mut search as *mut Search as LPARAM);
 	}
-	let rect = search.best?;
-	let (width, height) = (rect.w().round() as i32, rect.h().round() as i32);
+	let (source, rect) = search.best?;
 	// An auto-hidden taskbar is only a sliver on screen; there is nothing to show.
-	if width < 8 || height < 8 {
+	if rect.w() < 8.0 || rect.h() < 8.0 {
 		return None;
 	}
+	let (width, height) = (rect.w().round() as i32, rect.h().round() as i32);
 
 	unsafe {
 		let screen_dc = GetDC(0);
@@ -2215,8 +2318,96 @@ fn capture_taskbar(screen: Rect) -> Option<TaskbarSnap> {
 			SRCCOPY,
 		);
 		ReleaseDC(0, screen_dc);
-		Some(TaskbarSnap { dc, bitmap, rect })
+
+		let instance = GetModuleHandleW(core::ptr::null());
+		let class = wide("TaskView2Taskbar");
+		let wc = WNDCLASSEXW {
+			lpfnWndProc: Some(taskbar_proc),
+			hInstance: instance,
+			lpszClassName: class.as_ptr(),
+			..Default::default()
+		};
+		if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+			DeleteDC(dc);
+			DeleteObject(bitmap);
+			return None;
+		}
+		let mut gfx = Box::new(TaskbarGfx { dc, bitmap });
+		let hwnd = CreateWindowExW(
+			WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+			class.as_ptr(),
+			core::ptr::null(),
+			WS_POPUP,
+			rect.left.round() as i32,
+			rect.top.round() as i32,
+			width,
+			height,
+			0,
+			0,
+			instance,
+			core::ptr::null_mut(),
+		);
+		if hwnd == 0 {
+			return None;
+		}
+		SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *gfx as *mut TaskbarGfx as isize);
+		// Showing it is invisible: it paints exactly the pixels of the bar it
+		// covers, and the overlay hides it immediately afterwards.
+		ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+		UpdateWindow(hwnd);
+		Some(Taskbar {
+			source,
+			hwnd,
+			rect,
+			thumb: None,
+			_gfx: gfx,
+		})
 	}
+}
+
+/// Paints the captured taskbar still; used as a DWM thumbnail source.
+unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+	match msg {
+		WM_ERASEBKGND => 1,
+		WM_PAINT => {
+			let mut ps = PAINTSTRUCT::default();
+			let hdc = BeginPaint(hwnd, &mut ps);
+			let gfx = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const TaskbarGfx;
+			if hdc != 0 && !gfx.is_null() {
+				let mut client = RECT::default();
+				GetClientRect(hwnd, &mut client);
+				BitBlt(
+					hdc,
+					0,
+					0,
+					client.width(),
+					client.height(),
+					(*gfx).dc,
+					0,
+					0,
+					SRCCOPY,
+				);
+			}
+			EndPaint(hwnd, &ps);
+			0
+		}
+		_ => DefWindowProcW(hwnd, msg, wp, lp),
+	}
+}
+
+
+/// Top-level windows in z-order, top-most first.
+fn z_order() -> Vec<HWND> {
+	unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
+		let list = &mut *(lp as *mut Vec<HWND>);
+		list.push(hwnd);
+		1
+	}
+	let mut list: Vec<HWND> = Vec::new();
+	unsafe {
+		EnumWindows(collect, &mut list as *mut Vec<HWND> as LPARAM);
+	}
+	list
 }
 
 fn plural(n: usize) -> String {
