@@ -37,9 +37,8 @@ and shows every top-level window as a **live DWM thumbnail**:
   screen** while its window thumbnails fly to their real positions, then that
   desktop is switched to instantly and the window is focused in one go.
 * **Clicking a thumbnail** reverses the animation (the clicked thumbnail is
-  raised to the top of the z-order and the others dim slightly), then the app
-  exits and the corresponding window is focused - switching virtual desktops
-  first if necessary. Minimised windows are restored. When the chosen window
+  raised to the top of the z-order), then the app exits and the corresponding
+  window is focused - switching virtual desktops first if necessary. Minimised windows are restored. When the chosen window
   lives on another virtual desktop, the desktop switch happens **instantly**
   just as the animation lands, so the thumbnails turn into the real windows
   with no separate desktop-slide transition in between.

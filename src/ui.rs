@@ -1178,12 +1178,10 @@ impl App {
 			let from = anim.from.get(i).copied().unwrap_or(th.target);
 			let to = anim.to.get(i).copied().unwrap_or(th.target);
 			th.cur = Rect::lerp(from, to, e);
-			let opacity =
-				if anim.kind == Kind::Exit && anim.chosen.is_some() && anim.chosen != Some(i) {
-					0.72
-				} else {
-					1.0
-				} * fade;
+			// Keep every thumbnail fully opaque while it flies back: a dimmed
+			// sibling looks like a rendering glitch next to the real window it
+			// is about to land on.
+			let opacity = fade;
 			if let Some(h) = th.dwm {
 				thumbs::apply(
 					h,
