@@ -16,6 +16,9 @@ use crate::util::{ease_in_out, wide, Rect};
 /// Distinct wallpaper images kept in memory at once.
 const MAX_WALLPAPERS: usize = 8;
 
+/// How far past the screen edge the strip travels, so its border is fully gone.
+const STRIP_SLIDE_EXTRA: f64 = 16.0;
+
 #[derive(Clone)]
 pub struct Settings {
 	pub duration_ms: f64,
@@ -135,8 +138,6 @@ struct SceneKey {
 	height: i32,
 	view: usize,
 	current: usize,
-	hover_mini: Option<(usize, usize)>,
-	hover_card: Option<usize>,
 	exiting: bool,
 	rev: u64,
 }
@@ -148,6 +149,51 @@ struct Scene {
 }
 
 impl Drop for Scene {
+	fn drop(&mut self) {
+		unsafe {
+			DeleteDC(self.dc);
+			DeleteObject(self.bitmap);
+		}
+	}
+}
+
+/// The left strip is cached separately from the rest of the background so that
+/// it can slide in and out of the screen while the wallpaper stays put.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StripKey {
+	width: i32,
+	height: i32,
+	view: usize,
+	current: usize,
+	hover_mini: Option<(usize, usize)>,
+	hover_card: Option<usize>,
+	rev: u64,
+}
+
+struct StripLayer {
+	dc: HDC,
+	bitmap: HBITMAP,
+	key: StripKey,
+}
+
+impl Drop for StripLayer {
+	fn drop(&mut self) {
+		unsafe {
+			DeleteDC(self.dc);
+			DeleteObject(self.bitmap);
+		}
+	}
+}
+
+/// A still of the taskbar taken just before the overlay appears, so the bar can
+/// slide away (and come back) instead of popping out of existence.
+struct TaskbarSnap {
+	dc: HDC,
+	bitmap: HBITMAP,
+	rect: Rect,
+}
+
+impl Drop for TaskbarSnap {
 	fn drop(&mut self) {
 		unsafe {
 			DeleteDC(self.dc);
@@ -207,6 +253,9 @@ struct Anim {
 	/// Window to activate when the exit animation finishes.
 	target: Option<Activate>,
 	fade_in: bool,
+	/// Slide the strip and the taskbar snapshot with this animation (only for
+	/// opening the overlay and closing it, not for view switches).
+	slide: bool,
 }
 
 /// The "dive into a desktop" transition used when a window is clicked inside a
@@ -262,6 +311,14 @@ pub struct App {
 	/// Bumped whenever the static layer's content changes (layout rebuilds,
 	/// miniatures added or removed).
 	scene_rev: u64,
+	strip_layer: Option<StripLayer>,
+	taskbar: Option<TaskbarSnap>,
+	/// Horizontal offset of the strip and vertical offset of the taskbar
+	/// snapshot, both driven by the intro/exit animation.
+	strip_dx: f64,
+	taskbar_dy: f64,
+	/// Rounded strip offset currently applied to the miniature thumbnails.
+	mini_dx: f64,
 }
 
 pub fn run(settings: Settings) -> Result<(), String> {
@@ -430,8 +487,17 @@ impl App {
 			logged_first_paint: false,
 			scene: None,
 			scene_rev: 0,
+			strip_layer: None,
+			taskbar: None,
+			strip_dx: 0.0,
+			taskbar_dy: 0.0,
+			mini_dx: 0.0,
 		};
 		app.load_wallpapers(can_load_wallpaper);
+		// The screen still shows the real taskbar here: the window is not up yet.
+		app.taskbar = capture_taskbar(screen);
+		app.strip_dx = -(app.strip.w() + STRIP_SLIDE_EXTRA);
+		app.mini_dx = app.strip_dx.round();
 		app.rebuild_minis();
 		app.rebuild_view(false, settings.hold_ms);
 		app
@@ -619,6 +685,7 @@ impl App {
 					} else {
 						t.rect
 					};
+					let rect = rect.translate(self.strip_dx, 0.0);
 					thumbs::apply(h, self.to_client(rect), if dimmed { 170 } else { 255 });
 				}
 			}
@@ -638,6 +705,8 @@ impl App {
 	/// a window inside a preview card; `None` for the window when only the card
 	/// or its label was hit.
 	fn hit_mini(&self, x: f64, y: f64) -> Option<(usize, Option<usize>)> {
+		// While the strip slides in or out, the cards are drawn at an offset.
+		let x = x - self.strip_dx;
 		let s = self.dpi / 96.0;
 		for (di, m) in self.minis.iter().enumerate() {
 			if m.label.contains(x, y) {
@@ -906,6 +975,13 @@ impl App {
 
 		let from: Vec<Rect> = self.thumbs.iter().map(|t| t.start).collect();
 		let to: Vec<Rect> = self.thumbs.iter().map(|t| t.target).collect();
+		if fade_in {
+			// A view switch happens on an overlay that is already open: the
+			// strip and taskbar are where they belong, so do not slide them.
+			self.strip_dx = 0.0;
+			self.taskbar_dy = self.taskbar_height();
+			self.sync_mini_offset();
+		}
 		self.anim = Some(Anim {
 			start_at: Instant::now() + Duration::from_millis(hold_ms as u64),
 			dur: self.duration_ms / 1000.0,
@@ -915,6 +991,7 @@ impl App {
 			chosen: None,
 			target: None,
 			fade_in,
+			slide: !fade_in,
 		});
 		self.scene_rev = self.scene_rev.wrapping_add(1);
 		self.invalidate();
@@ -1005,7 +1082,6 @@ impl App {
 	/// Start the reverse animation. `chosen` is the index of the thumbnail to
 	/// keep on top (if any); `target` is the window to focus when it ends.
 	fn start_exit(&mut self, chosen: Option<usize>, target: Option<Activate>, factor: f64) {
-		self.hide_minis();
 		self.hover_thumb = None;
 
 		let from: Vec<Rect> = self.thumbs.iter().map(|t| t.cur).collect();
@@ -1019,6 +1095,7 @@ impl App {
 			chosen,
 			target,
 			fade_in: false,
+			slide: true,
 		});
 		debug_log(&format!(
 			"exit towards chosen={chosen:?} target={:?}",
@@ -1177,6 +1254,21 @@ impl App {
 			1.0
 		};
 
+		if anim.slide {
+			let travel = self.strip.w() + STRIP_SLIDE_EXTRA;
+			match anim.kind {
+				Kind::Intro => {
+					self.strip_dx = -travel * (1.0 - e);
+					self.taskbar_dy = self.taskbar_height() * e;
+				}
+				Kind::Exit => {
+					self.strip_dx = -travel * e;
+					self.taskbar_dy = self.taskbar_height() * (1.0 - e);
+				}
+			}
+			self.sync_mini_offset();
+		}
+
 		let (ox, oy) = (self.screen.left, self.screen.top);
 		for (i, th) in self.thumbs.iter_mut().enumerate() {
 			let from = anim.from.get(i).copied().unwrap_or(th.target);
@@ -1200,6 +1292,9 @@ impl App {
 				self.complete_exit(anim.target);
 				return;
 			}
+			self.strip_dx = 0.0;
+			self.taskbar_dy = self.taskbar_height();
+			self.sync_mini_offset();
 		} else {
 			self.anim = Some(anim);
 		}
@@ -1262,8 +1357,6 @@ impl App {
 			height,
 			view: self.view,
 			current: self.desktops.current,
-			hover_mini: self.hover_mini,
-			hover_card: self.hover_card,
 			exiting: self.exit_started(),
 			rev: self.scene_rev,
 		}
@@ -1314,19 +1407,86 @@ impl App {
 		scene_dc
 	}
 
-	/// Background, wallpaper, strip and header - everything that stays still
-	/// while thumbnails move.
+	/// Background, wallpaper and header - everything that stays still while
+	/// thumbnails move. The strip is cached on its own so it can slide.
 	fn paint_scene_background(&self, c: &Canvas) {
 		if !self.has_wallpaper(self.view) {
 			c.fill(self.screen, THEME.bg);
 		}
 		self.draw_wallpaper(c, self.view, self.screen);
 		if !self.exit_started() {
-			self.paint_strip(c);
 			self.paint_header(c);
 			if self.thumbs.is_empty() {
 				self.paint_empty(c);
 			}
+		}
+	}
+
+	/// Strip content, painted once into a strip sized bitmap.
+	fn ensure_strip(&mut self) -> HDC {
+		let width = self.strip.w().round().max(1.0) as i32;
+		let height = self.screen.h().round().max(1.0) as i32;
+		let key = StripKey {
+			width,
+			height,
+			view: self.view,
+			current: self.desktops.current,
+			hover_mini: self.hover_mini,
+			hover_card: self.hover_card,
+			rev: self.scene_rev,
+		};
+		if let Some(layer) = &self.strip_layer {
+			if layer.key == key {
+				return layer.dc;
+			}
+		}
+		self.strip_layer = None;
+
+		unsafe {
+			let screen = GetDC(0);
+			if screen == 0 {
+				return 0;
+			}
+			let dc = CreateCompatibleDC(screen);
+			let bitmap = CreateCompatibleBitmap(screen, width, height);
+			ReleaseDC(0, screen);
+			if dc == 0 || bitmap == 0 {
+				if dc != 0 {
+					DeleteDC(dc);
+				}
+				if bitmap != 0 {
+					DeleteObject(bitmap);
+				}
+				return 0;
+			}
+			SelectObject(dc, bitmap);
+			self.strip_layer = Some(StripLayer { dc, bitmap, key });
+		}
+
+		let dc = self.strip_layer.as_ref().map(|l| l.dc).unwrap_or(0);
+		if dc == 0 {
+			return 0;
+		}
+		let c = Canvas {
+			hdc: dc,
+			dpi: self.dpi,
+			// Strip local coordinates: screen x = strip.left + local x.
+			origin: (self.strip.left, self.screen.top),
+		};
+		self.paint_strip(&c);
+		dc
+	}
+
+	fn taskbar_height(&self) -> f64 {
+		self.taskbar.as_ref().map(|t| t.rect.h()).unwrap_or(0.0)
+	}
+
+	/// Keep the miniature thumbnails glued to the sliding strip.
+	fn sync_mini_offset(&mut self) {
+		let dx = self.strip_dx.round();
+		if dx != self.mini_dx {
+			self.mini_dx = dx;
+			self.apply_mini_thumbs();
 		}
 	}
 
@@ -1566,8 +1726,52 @@ impl App {
 			} else {
 				self.paint_scene_background(&c);
 			}
+
+			let (ox, oy) = (self.screen.left, self.screen.top);
+			let strip_dc = self.ensure_strip();
+			if strip_dc != 0 {
+				let dx = self.strip_dx.round() as i32;
+				let w = self.strip.w().round() as i32;
+				let h = self.strip.h().round() as i32;
+				unsafe {
+					BitBlt(
+						target,
+						(self.strip.left - ox).round() as i32 + dx,
+						(self.strip.top - oy).round() as i32,
+						w,
+						h,
+						strip_dc,
+						0,
+						0,
+						SRCCOPY,
+					);
+				}
+			}
+
 			for i in 0..self.thumbs.len() {
 				self.paint_thumb(&c, i);
+			}
+
+			// The real taskbar sits on top of the overlay while it slides away
+			// at the start of the animation, and slides back in at the end.
+			if let Some(tb) = &self.taskbar {
+				let dy = self.taskbar_dy.round() as i32;
+				let h = tb.rect.h().round() as i32;
+				if dy < h {
+					unsafe {
+						BitBlt(
+							target,
+							(tb.rect.left - ox).round() as i32,
+							(tb.rect.top - oy).round() as i32 + dy,
+							tb.rect.w().round() as i32,
+							h,
+							tb.dc,
+							0,
+							0,
+							SRCCOPY,
+						);
+					}
+				}
 			}
 		}
 
@@ -1920,6 +2124,98 @@ impl App {
 				DT_CENTER | DT_VCENTER | DT_SINGLELINE,
 			);
 		}
+	}
+}
+
+/// Copy the taskbar that belongs to `screen`. Called before the overlay window
+/// becomes visible, so the bitmap holds the real bar; it is then drawn sliding
+/// out and back in with the animation.
+fn capture_taskbar(screen: Rect) -> Option<TaskbarSnap> {
+	struct Search {
+		screen: Rect,
+		best: Option<Rect>,
+		area: f64,
+	}
+
+	unsafe extern "system" fn visit(hwnd: HWND, lp: LPARAM) -> BOOL {
+		let search = &mut *(lp as *mut Search);
+		let mut class = [0u16; 64];
+		let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+		if len <= 0 {
+			return 1;
+		}
+		let name = String::from_utf16_lossy(&class[..len as usize]);
+		if name != "Shell_TrayWnd" && name != "Shell_SecondaryTrayWnd" {
+			return 1;
+		}
+		if IsWindowVisible(hwnd) == 0 {
+			return 1;
+		}
+		let mut r = RECT::default();
+		if GetWindowRect(hwnd, &mut r) == 0 {
+			return 1;
+		}
+		let rect = Rect::new(
+			r.left as f64,
+			r.top as f64,
+			r.right as f64,
+			r.bottom as f64,
+		);
+		let visible = rect.intersection(&search.screen);
+		let area = visible.area();
+		if area > search.area {
+			search.area = area;
+			search.best = Some(visible);
+		}
+		1
+	}
+
+	let mut search = Search {
+		screen,
+		best: None,
+		area: 0.0,
+	};
+	unsafe {
+		EnumWindows(visit, &mut search as *mut Search as LPARAM);
+	}
+	let rect = search.best?;
+	let (width, height) = (rect.w().round() as i32, rect.h().round() as i32);
+	// An auto-hidden taskbar is only a sliver on screen; there is nothing to show.
+	if width < 8 || height < 8 {
+		return None;
+	}
+
+	unsafe {
+		let screen_dc = GetDC(0);
+		if screen_dc == 0 {
+			return None;
+		}
+		let dc = CreateCompatibleDC(screen_dc);
+		let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+		if dc == 0 || bitmap == 0 {
+			if dc != 0 {
+				DeleteDC(dc);
+			}
+			if bitmap != 0 {
+				DeleteObject(bitmap);
+			}
+			ReleaseDC(0, screen_dc);
+			return None;
+		}
+		SelectObject(dc, bitmap);
+		BitBlt(
+			dc,
+			0,
+			0,
+			width,
+			height,
+			screen_dc,
+			rect.left.round() as i32,
+			rect.top.round() as i32,
+			SRCCOPY,
+		);
+		ReleaseDC(0, screen_dc);
+		Some(TaskbarSnap { dc, bitmap, rect })
 	}
 }
 

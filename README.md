@@ -161,11 +161,18 @@ rectangle, so hiding the overlay at the end is seamless. Cross-desktop view
 changes fade the new thumbnails in via the DWM thumbnail opacity.
 
 The background, wallpaper and left strip only change when the view or the hover
-state does, so they are painted once into a cached bitmap. An animation frame is
-therefore one blit of that layer plus the few moving thumbnail borders and
-titles (about 6 ms for a dozen windows on a 3440x1440 display), and the window
-surface is published once per frame with a single `BitBlt` followed by
-`GdiFlush()` and `DwmFlush()`.
+state does, so they are painted once into cached bitmaps (the strip on its own,
+since it moves). An animation frame is therefore two blits of those layers plus
+the few moving thumbnail borders and titles (about 7 ms for a dozen windows on a
+3440x1440 display), and the window surface is published once per frame with a
+single `BitBlt` followed by `GdiFlush()` and `DwmFlush()`.
+
+The opening animation also slides the **desktop strip in from the left edge**,
+with the live thumbnails inside it, and pushes a **snapshot of the taskbar**
+(taken just before the overlay covers it) down off the screen. The reverse
+animation mirrors both: the strip leaves to the left while the taskbar rises
+back into its real place, so the hand-off when the overlay disappears is exact.
+A view switch (wheel / arrow keys) does not repeat those slides.
 
 Clicking a window inside a *miniature* of another desktop uses a dedicated
 "dive" transition: the card grows from its place in the strip to the full
