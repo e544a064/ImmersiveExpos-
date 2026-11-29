@@ -1,0 +1,1430 @@
+//! The full-screen overlay: state machine, animation, painting and input.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::desktops::Desktops;
+use crate::draw::{Canvas, Fonts, THEME};
+use crate::ffi::*;
+use crate::layout::{self, Item};
+use crate::thumbs::{self, Capture};
+use crate::topwin::{self, WinInfo};
+use crate::util::{ease_in_out, wide, Rect};
+
+pub struct Settings {
+	pub duration_ms: f64,
+	pub hold_ms: f64,
+	pub gap: f64,
+	pub strip_w: f64,
+	pub start_view: Option<usize>,
+}
+
+pub struct Geometry {
+	pub strip: Rect,
+	pub container: Rect,
+}
+
+/// Shared between the overlay and the `--list` diagnostics so both agree.
+pub fn geometry(screen: Rect, dpi: f64, strip_w: f64) -> Geometry {
+	let s = |v: f64| v * dpi / 96.0;
+	let strip_w = s(strip_w).min(screen.w() * 0.35);
+	let strip = Rect::new(
+		screen.left,
+		screen.top,
+		screen.left + strip_w,
+		screen.bottom,
+	);
+	let container = Rect::new(
+		screen.left + strip_w + s(36.0),
+		screen.top + s(58.0),
+		screen.right - s(30.0),
+		screen.bottom - s(30.0),
+	);
+	Geometry { strip, container }
+}
+
+fn debug_log(msg: &str) {
+	if let Ok(path) = std::env::var("TASKVIEW_DEBUG") {
+		use std::sync::atomic::{AtomicU64, Ordering};
+		use std::sync::OnceLock;
+		static START: OnceLock<std::time::Instant> = OnceLock::new();
+		static SEQ: AtomicU64 = AtomicU64::new(0);
+		let start = START.get_or_init(std::time::Instant::now);
+		let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+		if let Ok(mut f) = (
+			std::fs::OpenOptions::new()
+			. create(true)
+			. append(true)
+			. open(path)
+		) {
+			use std::io::Write;
+			let _ = writeln!(
+				f,
+				"{:>6.1}ms #{:<6} {msg}",
+				start.elapsed().as_secs_f64() * 1000.0,
+				seq
+			);
+		}
+	}
+}
+
+impl Default for Settings {
+	fn default() -> Self {
+		Settings {
+			duration_ms: 420.0,
+			hold_ms: 80.0,
+			gap: 24.0,
+			strip_w: 300.0,
+			start_view: None,
+		}
+	}
+}
+
+struct Thumb {
+	win: WinInfo,
+	/// Where the real window is: the reverse animation returns here.
+	start: Rect,
+	/// Where the layout wants the thumbnail.
+	target: Rect,
+	/// Current animated rectangle.
+	cur: Rect,
+	dwm: Option<HTHUMBNAIL>,
+	capture: Option<Capture>,
+}
+
+impl Drop for Thumb {
+	fn drop(&mut self) {
+		if let Some(h) = self.dwm.take() {
+			thumbs::unregister(h);
+		}
+	}
+}
+
+/// A window drawn inside a desktop miniature in the left strip.
+struct MiniThumb {
+	win: WinInfo,
+	/// Scaled-down position inside the miniature card (screen coordinates).
+	rect: Rect,
+	dwm: Option<HTHUMBNAIL>,
+	capture: Option<Capture>,
+}
+
+impl Drop for MiniThumb {
+	fn drop(&mut self) {
+		if let Some(h) = self.dwm.take() {
+			thumbs::unregister(h);
+		}
+	}
+}
+
+/// A desktop preview card: a scaled copy of the layout we would see after
+/// navigating to that desktop, with live window thumbnails inside it.
+struct DesktopMini {
+	desktop: usize,
+	label: Rect,
+	card: Rect,
+	thumbs: Vec<MiniThumb>,
+}
+
+/// What the exit animation should focus when it finishes.
+#[derive(Copy, Clone)]
+struct Activate {
+	hwnd: HWND,
+	desktop: Option<usize>,
+	iconic: bool,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Kind {
+	Intro,
+	Exit,
+}
+
+struct Anim {
+	start_at: Instant,
+	dur: f64,
+	from: Vec<Rect>,
+	to: Vec<Rect>,
+	kind: Kind,
+	/// Index of the raised thumbnail, when one of the main thumbnails was hit.
+	chosen: Option<usize>,
+	/// Window to activate when the exit animation finishes.
+	target: Option<Activate>,
+	fade_in: bool,
+}
+
+/// Guards against re-entering the window procedure while application state is
+/// already borrowed. Windows sends several messages synchronously from inside
+/// calls like `ShowWindow` and `SetCursor`; handling those re-entrantly would
+/// alias the `&mut App`.
+static IN_WNDPROC: AtomicBool = AtomicBool::new(false);
+
+pub struct App {
+	hwnd: HWND,
+	screen: Rect,
+	dpi: f64,
+	strip: Rect,
+	container: Rect,
+	fonts: Fonts,
+	desktops: Desktops,
+	all: Vec<WinInfo>,
+	view: usize,
+	thumbs: Vec<Thumb>,
+	minis: Vec<DesktopMini>,
+	anim: Option<Anim>,
+	hover_thumb: Option<usize>,
+	hover_mini: Option<(usize, usize)>,
+	hover_card: Option<usize>,
+	quit: bool,
+	duration_ms: f64,
+	gap: f64,
+}
+
+pub fn run(settings: Settings) -> Result<(), String> {
+	unsafe {
+		SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+	}
+
+	let mut pt = POINT::default();
+	unsafe {
+		GetCursorPos(&mut pt);
+	}
+	let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+	let mut mi = MONITORINFO {
+		cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+		..Default::default()
+	};
+	if mon == 0 || unsafe { GetMonitorInfoW(mon, &mut mi) } == 0 {
+		return Err("could not query the monitor under the cursor".into());
+	}
+	let screen = Rect::new(
+		mi.rcMonitor.left as f64,
+		mi.rcMonitor.top as f64,
+		mi.rcMonitor.right as f64,
+		mi.rcMonitor.bottom as f64,
+	);
+
+	let instance = unsafe { GetModuleHandleW(core::ptr::null()) };
+	let class_name = wide("TaskView2Overlay");
+	let window_name = wide("taskview2");
+	let wc = WNDCLASSEXW {
+		style: 0x0002 | 0x0001, // CS_HREDRAW | CS_VREDRAW
+		lpfnWndProc: Some(wndproc),
+		hInstance: instance,
+		hCursor: unsafe { LoadCursorW(0, make_int_resource(IDC_ARROW)) },
+		lpszClassName: class_name.as_ptr(),
+		..Default::default()
+	};
+	if unsafe { RegisterClassExW(&wc) } == 0 {
+		return Err("RegisterClassExW failed".into());
+	}
+
+	let hwnd = unsafe {
+		CreateWindowExW(
+			WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+			class_name.as_ptr(),
+			window_name.as_ptr(),
+			WS_POPUP,
+			screen.left as i32,
+			screen.top as i32,
+			screen.w() as i32,
+			screen.h() as i32,
+			0,
+			0,
+			instance,
+			core::ptr::null_mut(),
+		)
+	};
+	if hwnd == 0 {
+		return Err("CreateWindowExW failed".into());
+	}
+
+	let mut dpi = unsafe { GetDpiForWindow(hwnd) } as f64;
+	if dpi < 48.0 {
+		dpi = 96.0;
+	}
+
+	let mut app = Box::new(App::new(hwnd, screen, dpi, &settings));
+	unsafe {
+		SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *app as *mut App as isize);
+		ShowWindow(hwnd, SW_SHOW);
+		SetWindowPos(
+			hwnd,
+			HWND_TOPMOST,
+			0,
+			0,
+			0,
+			0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+		);
+		force_foreground(hwnd);
+	}
+
+	let code = App::message_loop(&mut *app as *mut App);
+
+	unsafe {
+		SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+	}
+	drop(app);
+	unsafe {
+		if IsWindow(hwnd) != 0 {
+			DestroyWindow(hwnd);
+		}
+	}
+	if code == 0 {
+		Ok(())
+	} else {
+		Err(format!("window loop exited with {code}"))
+	}
+}
+
+impl App {
+	fn new(hwnd: HWND, screen: Rect, dpi: f64, settings: &Settings) -> App {
+		let geo = geometry(screen, dpi, settings.strip_w);
+		let (strip, container) = (geo.strip, geo.container);
+
+		let desktops = Desktops::load();
+		let pid = unsafe { GetCurrentProcessId() };
+		let scan = topwin::scan(&desktops, pid, unsafe { GetConsoleWindow() });
+		let view = settings
+			.start_view
+			.unwrap_or(desktops.current)
+			.min(desktops.list.len().saturating_sub(1));
+
+		let mut app = App {
+			hwnd,
+			screen,
+			dpi,
+			strip,
+			container,
+			fonts: Fonts::create(dpi),
+			desktops,
+			all: scan.windows,
+			view,
+			thumbs: Vec::new(),
+			minis: Vec::new(),
+			anim: None,
+			hover_thumb: None,
+			hover_mini: None,
+			hover_card: None,
+			quit: false,
+			duration_ms: settings.duration_ms.max(60.0),
+			gap: settings.gap * dpi / 96.0,
+		};
+		app.rebuild_minis();
+		app.rebuild_view(false, settings.hold_ms);
+		app
+	}
+
+	/* -------------------------------------------------------------- */
+	/* State														   */
+	/* -------------------------------------------------------------- */
+
+	fn win_count(&self, desktop: usize) -> usize {
+		self.all
+		. iter()
+		. filter(|w| w.desktop.is_none_or(|d| d == desktop))
+		. count()
+	}
+
+	/// Screen space -> overlay client space (DWM thumbnails and captures draw
+	/// in client coordinates).
+	fn to_client(&self, r: Rect) -> Rect {
+		r.translate(-self.screen.left, -self.screen.top)
+	}
+
+	fn start_rect_for(&self, window_rect: Rect) -> Rect {
+		if window_rect.intersection(&self.screen).area() > 1.0 {
+			window_rect
+		} else {
+			window_rect.clamped_inside(self.screen)
+		}
+	}
+
+	/* -------------------------------------------------------------- */
+	/* Desktop preview cards										   */
+	/* -------------------------------------------------------------- */
+
+	fn mini_aspect(&self) -> f64 {
+		(self.container.w() / self.container.h().max(1.0)).max(0.2)
+	}
+
+	/// Label + card rectangles for every virtual desktop, stacked top to bottom
+	/// in the left strip.
+	fn mini_entries(&self) -> Vec<(usize, Rect, Rect)> {
+		let s = self.dpi / 96.0;
+		let n = self.desktops.list.len();
+		if n == 0 {
+			return Vec::new();
+		}
+		let left = self.strip.left + 18.0 * s;
+		let width = (self.strip.w() - 36.0 * s).max(40.0);
+		let top = self.screen.top + 54.0 * s;
+		let bottom = self.screen.bottom - 132.0 * s;
+		let gap = 14.0 * s;
+		let label_h = 21.0 * s;
+		let label_gap = 5.0 * s;
+		let card_pad = 8.0 * s;
+
+		let avail = (bottom - top - gap * n.saturating_sub(1) as f64).max(40.0);
+		let aspect = self.mini_aspect();
+		let natural_card_h = width / aspect;
+		let natural_entry = label_h + label_gap + natural_card_h + card_pad;
+		let per_entry = avail / n as f64;
+		let entry_h = per_entry.min(natural_entry);
+		let card_h = (entry_h - label_h - label_gap - card_pad).max(12.0 * s);
+		let card_w = (card_h * aspect).min(width);
+		let card_h = card_w / aspect;
+
+		let mut out = Vec::with_capacity(n);
+		let mut y = top;
+		for i in 0..n {
+			let label = Rect::new(left, y, left + width, y + label_h);
+			let card = Rect::from_xywh(
+				left + (width - card_w) * 0.5,
+				y + label_h + label_gap,
+				card_w,
+				card_h,
+			);
+			out.push((i, label, card));
+			y += entry_h + gap;
+		}
+		out
+	}
+
+	/// Build one live miniature per desktop: the exact same layout we would use
+	/// after navigating there, scaled into the card.
+	fn rebuild_minis(&mut self) {
+		self.minis.clear();
+		self.hover_mini = None;
+		self.hover_card = None;
+
+		let aspect_scale = 1.0;
+		let mut budget = 240usize;
+
+		for (desktop, label, card) in self.mini_entries() {
+			let mut wins: Vec<&WinInfo> = (
+				self
+				. all
+				. iter()
+				. filter(|w| w.desktop.is_none_or(|d| d == desktop))
+				. collect()
+			);
+			wins.reverse();
+
+			let items: Vec<Item> = (
+				wins
+				. iter()
+				. map(|w| Item {
+					size: (w.rect.w(), w.rect.h()),
+					anchor: w.rect.center(),
+				})
+				. collect()
+			);
+			let solution = layout::solve(&items, self.container, self.gap);
+			let scale = (card.w() / self.container.w().max(1.0)) * aspect_scale;
+			debug_log(&format!(
+				"mini desktop={} card=({:.0},{:.0},{:.0},{:.0}) scale={:.4} windows={}",
+				desktop,
+				card.left,
+				card.top,
+				card.right,
+				card.bottom,
+				scale,
+				wins.len()
+			));
+
+			let mut thumbs = Vec::with_capacity(wins.len());
+			for (w, packed) in wins.into_iter().zip(solution.rects) {
+				let rect = Rect::from_xywh(
+					card.left + (packed.left - self.container.left) * scale,
+					card.top + (packed.top - self.container.top) * scale,
+					packed.w() * scale,
+					packed.h() * scale,
+				);
+				debug_log(&format!(
+					"   mini {} {:.0}x{:.0} at {:.0},{:.0}",
+					w.title.chars().take(36).collect::<String>(),
+					rect.w(),
+					rect.h(),
+					rect.left,
+					rect.top
+				));
+				let mut t = MiniThumb {
+					win: w.clone(),
+					rect,
+					dwm: None,
+					capture: None,
+				};
+				if budget > 0 {
+					if w.iconic {
+						t.capture = Capture::grab(w.hwnd);
+					} else {
+						t.dwm = thumbs::register(self.hwnd, w.hwnd);
+						if t.dwm.is_none() {
+							t.capture = Capture::grab(w.hwnd);
+						}
+					}
+					if t.dwm.is_some() || t.capture.is_some() {
+						budget -= 1;
+					}
+				}
+				thumbs.push(t);
+			}
+			self.minis.push(DesktopMini {
+				desktop,
+				label,
+				card,
+				thumbs,
+			});
+		}
+
+		self.apply_mini_thumbs();
+	}
+
+	/// Apply destination rects and opacity to every live miniature. The hovered
+	/// window is inset slightly so its accent outline is not covered by the DWM
+	/// thumbnail, and its siblings are dimmed a little.
+	fn apply_mini_thumbs(&self) {
+		let s = self.dpi / 96.0;
+		for (di, m) in self.minis.iter().enumerate() {
+			for (ti, t) in m.thumbs.iter().enumerate() {
+				if let Some(h) = t.dwm {
+					let hovered = self.hover_mini == Some((di, ti));
+					let dimmed = self.hover_mini.is_some_and(|(hd, _)| hd == di && !hovered);
+					let inset = if hovered { 1.5 * s } else { 0.0 };
+					let rect = if inset > 0.0 {
+						t.rect.inset(inset)
+					} else {
+						t.rect
+					};
+					thumbs::apply(h, self.to_client(rect), if dimmed { 170 } else { 255 });
+				}
+			}
+		}
+	}
+
+	fn hide_minis(&mut self) {
+		for m in &mut self.minis {
+			m.thumbs.clear();
+		}
+		self.hover_mini = None;
+		self.hover_card = None;
+	}
+
+	/// (desktop index, window index inside that desktop) when the point is over
+	/// a window inside a preview card; `None` for the window when only the card
+	/// or its label was hit.
+	fn hit_mini(&self, x: f64, y: f64) -> Option<(usize, Option<usize>)> {
+		let s = self.dpi / 96.0;
+		for (di, m) in self.minis.iter().enumerate() {
+			if m.label.contains(x, y) {
+				return Some((di, None));
+			}
+			if !m.card.inflate(2.0).contains(x, y) {
+				continue;
+			}
+			for (ti, t) in m.thumbs.iter().enumerate().rev() {
+				if t.rect.inflate(1.0 * s).contains(x, y) {
+					return Some((di, Some(ti)));
+				}
+			}
+			return Some((di, None));
+		}
+		None
+	}
+
+	/// Clicking a window in a miniature jumps straight to that window, even if
+	/// it lives on another virtual desktop.
+	fn activate_window(&mut self, win: &WinInfo) {
+		if self.exit_started() {
+			return;
+		}
+		let target = Activate {
+			hwnd: win.hwnd,
+			desktop: win.desktop,
+			iconic: win.iconic,
+		};
+
+		let mut chosen = self.thumbs.iter().position(|t| t.win.hwnd == win.hwnd);
+		if let Some(i) = chosen {
+			let t = self.thumbs.remove(i);
+			self.thumbs.push(t);
+			chosen = Some(self.thumbs.len() - 1);
+			self.reorder_thumbnails();
+		}
+		self.start_exit(chosen, Some(target), 0.6);
+	}
+
+	fn rebuild_view(&mut self, fade_in: bool, hold_ms: f64) {
+		self.thumbs.clear();
+		self.hover_thumb = None;
+
+		let view = self.view;
+		let mut wins: Vec<&WinInfo> = (
+			self
+			. all
+			. iter()
+			. filter(|w| w.desktop.is_none_or(|d| d == view))
+			. collect()
+		);
+		// EnumWindows order is top-most first; thumbnails are registered bottom
+		// first so the compositor stacks them the same way the windows are.
+		wins.reverse();
+
+		let items: Vec<Item> = (
+			wins
+			. iter()
+			. map(|w| Item {
+				size: (w.rect.w(), w.rect.h()),
+				anchor: w.rect.center(),
+			})
+			. collect()
+		);
+		let solution = layout::solve(&items, self.container, self.gap);
+		debug_log(&format!(
+			"view={} scale={:.4} container=({:.0},{:.0},{:.0},{:.0}) windows={}",
+			view,
+			solution.scale,
+			self.container.left,
+			self.container.top,
+			self.container.right,
+			self.container.bottom,
+			wins.len()
+		));
+		for (w, r) in wins.iter().zip(solution.rects.iter()) {
+			debug_log(&format!(
+				"   {} {:.0}x{:.0} at {:.0},{:.0}  (was {:.0},{:.0} {:.0}x{:.0})",
+				w.title.chars().take(40).collect::<String>(),
+				r.w(),
+				r.h(),
+				r.left,
+				r.top,
+				w.rect.left,
+				w.rect.top,
+				w.rect.w(),
+				w.rect.h()
+			));
+		}
+
+		for (w, packed) in wins.into_iter().zip(solution.rects) {
+			let start = self.start_rect_for(w.rect);
+			let mut t = Thumb {
+				win: w.clone(),
+				start,
+				target: packed,
+				cur: start,
+				dwm: None,
+				capture: None,
+			};
+			if w.iconic {
+				// DWM does not render a live thumbnail for minimised windows,
+				// so use a snapshot instead.
+				t.capture = Capture::grab(w.hwnd);
+			} else {
+				t.dwm = thumbs::register(self.hwnd, w.hwnd);
+				if t.dwm.is_none() {
+					t.capture = Capture::grab(w.hwnd);
+				}
+			}
+			if let Some(h) = t.dwm {
+				thumbs::apply(h, self.to_client(start), if fade_in { 0 } else { 255 });
+			}
+			self.thumbs.push(t);
+		}
+
+		let from: Vec<Rect> = self.thumbs.iter().map(|t| t.start).collect();
+		let to: Vec<Rect> = self.thumbs.iter().map(|t| t.target).collect();
+		self.anim = Some(Anim {
+			start_at: Instant::now() + Duration::from_millis(hold_ms as u64),
+			dur: self.duration_ms / 1000.0,
+			from,
+			to,
+			kind: Kind::Intro,
+			chosen: None,
+			target: None,
+			fade_in,
+		});
+		self.invalidate();
+	}
+
+	fn set_view(&mut self, idx: usize) {
+		if idx == self.view || idx >= self.desktops.list.len() || self.exit_started() {
+			return;
+		}
+		self.view = idx;
+		self.rebuild_view(true, 0.0);
+	}
+
+	fn exit_started(&self) -> bool {
+		matches!(self.anim.as_ref().map(|a| a.kind), Some(Kind::Exit))
+	}
+
+	fn begin_exit(&mut self, chosen: Option<usize>) {
+		if self.exit_started() {
+			return;
+		}
+		let mut chosen = chosen;
+		let mut target = None;
+		if let Some(i) = chosen {
+			if i < self.thumbs.len() {
+				let t = self.thumbs.remove(i);
+				self.thumbs.push(t);
+				chosen = Some(self.thumbs.len() - 1);
+				self.reorder_thumbnails();
+				if let Some(t) = self.thumbs.last() {
+					target = Some(Activate {
+						hwnd: t.win.hwnd,
+						desktop: t.win.desktop,
+						iconic: t.win.iconic,
+					});
+				}
+			} else {
+				chosen = None;
+			}
+		}
+		self.start_exit(chosen, target, 0.85);
+	}
+
+	/// Start the reverse animation. `chosen` is the index of the thumbnail to
+	/// keep on top (if any); `target` is the window to focus when it ends.
+	fn start_exit(&mut self, chosen: Option<usize>, target: Option<Activate>, factor: f64) {
+		self.hide_minis();
+		self.hover_thumb = None;
+
+		let from: Vec<Rect> = self.thumbs.iter().map(|t| t.cur).collect();
+		let to: Vec<Rect> = self.thumbs.iter().map(|t| t.start).collect();
+		self.anim = Some(Anim {
+			start_at: Instant::now(),
+			dur: (self.duration_ms * factor / 1000.0).max(0.14),
+			from,
+			to,
+			kind: Kind::Exit,
+			chosen,
+			target,
+			fade_in: false,
+		});
+		debug_log(&format!(
+			"exit towards chosen={chosen:?} target={:?}",
+			target.map(|t| t.hwnd)
+		));
+		self.update_cursor();
+		self.invalidate();
+	}
+
+	/// Re-register every DWM thumbnail in vec order so the chosen one (now at
+	/// the end) ends up on top of the stack.
+	fn reorder_thumbnails(&mut self) {
+		for t in self.thumbs.iter_mut() {
+			if let Some(h) = t.dwm.take() {
+				thumbs::unregister(h);
+			}
+		}
+		for t in self.thumbs.iter_mut() {
+			if t.capture.is_none() {
+				t.dwm = thumbs::register(self.hwnd, t.win.hwnd);
+			}
+		}
+		for t in self.thumbs.iter() {
+			if let Some(h) = t.dwm {
+				thumbs::apply(h, self.to_client(t.cur), 255);
+			}
+		}
+	}
+
+	fn complete_exit(&mut self, target: Option<Activate>) {
+		debug_log(&format!(
+			"complete_exit target={:?}",
+			target.map(|t| t.hwnd)
+		));
+		self.quit = true;
+
+		// Focus before hiding: our process is still the foreground process, so
+		// the foreground lock allows the switch.
+		if let Some(t) = target {
+			if let Some(d) = t.desktop {
+				if d != self.desktops.current {
+					self.desktops.switch_to(d);
+				}
+			}
+			unsafe {
+				if t.iconic || IsIconic(t.hwnd) != 0 {
+					ShowWindowAsync(t.hwnd, SW_RESTORE);
+					std::thread::sleep(Duration::from_millis(80));
+				}
+				if SetForegroundWindow(t.hwnd) == 0 {
+					// A synthetic Alt tap clears the foreground lock timeout.
+					keybd_event(0x12 /* VK_MENU */, 0, 0, 0);
+					keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0);
+					if SetForegroundWindow(t.hwnd) == 0 {
+						SwitchToThisWindow(t.hwnd, 0);
+					}
+				}
+			}
+		}
+		unsafe {
+			ShowWindow(self.hwnd, SW_HIDE);
+		}
+	}
+
+	/* -------------------------------------------------------------- */
+	/* Loop															*/
+	/* -------------------------------------------------------------- */
+
+	fn message_loop(ptr: *mut App) -> i32 {
+		let mut msg = MSG::default();
+		loop {
+			let animating = unsafe { (*ptr).anim.is_some() };
+			if animating {
+				loop {
+					let more = unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) };
+					if more == 0 {
+						break;
+					}
+					if msg.message == WM_QUIT {
+						return msg.wParam as i32;
+					}
+					unsafe {
+						TranslateMessage(&msg);
+						DispatchMessageW(&msg);
+					}
+				}
+				// Messages raised synchronously by the calls inside `tick`
+				// (ShowWindow, SetCursor, ...) must not re-enter the app state.
+				let quit = {
+					let prev = IN_WNDPROC.swap(true, Ordering::Relaxed);
+					let q = unsafe {
+						(*ptr).tick(Instant::now());
+						(*ptr).quit
+					};
+					IN_WNDPROC.store(prev, Ordering::Relaxed);
+					q
+				};
+				if quit {
+					return 0;
+				}
+				unsafe {
+					DwmFlush();
+				}
+			} else {
+				let r = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
+				if r == 0 || r == -1 {
+					return 0;
+				}
+				unsafe {
+					TranslateMessage(&msg);
+					DispatchMessageW(&msg);
+				}
+			}
+		}
+	}
+
+	fn tick(&mut self, now: Instant) {
+		let anim = match self.anim.take() {
+			Some(a) => a,
+			None => return,
+		};
+		let elapsed = now.saturating_duration_since(anim.start_at).as_secs_f64();
+		let t = if anim.dur <= 0.0 {
+			1.0
+		} else {
+			(elapsed / anim.dur).clamp(0.0, 1.0)
+		};
+		let e = ease_in_out(t);
+		let fade = if anim.fade_in {
+			(t / 0.3).clamp(0.0, 1.0)
+		} else {
+			1.0
+		};
+
+		let (ox, oy) = (self.screen.left, self.screen.top);
+		for (i, th) in self.thumbs.iter_mut().enumerate() {
+			let from = anim.from.get(i).copied().unwrap_or(th.target);
+			let to = anim.to.get(i).copied().unwrap_or(th.target);
+			th.cur = Rect::lerp(from, to, e);
+			let opacity =
+				if anim.kind == Kind::Exit && anim.chosen.is_some() && anim.chosen != Some(i) {
+					0.72
+				} else {
+					1.0
+				} * fade;
+			if let Some(h) = th.dwm {
+				thumbs::apply(
+					h,
+					th.cur.translate(-ox, -oy),
+					(opacity * 255.0).round().clamp(0.0, 255.0) as u8,
+				);
+			}
+		}
+
+		if t >= 1.0 {
+			if anim.kind == Kind::Exit {
+				self.complete_exit(anim.target);
+				return;
+			}
+		} else {
+			self.anim = Some(anim);
+		}
+		self.invalidate();
+	}
+
+	fn invalidate(&self) {
+		unsafe {
+			InvalidateRect(self.hwnd, core::ptr::null(), 0);
+		}
+	}
+
+	/* -------------------------------------------------------------- */
+	/* Input														   */
+	/* -------------------------------------------------------------- */
+
+	fn mouse_pos(&self, lparam: LPARAM) -> (f64, f64) {
+		let x = (lparam & 0xffff) as u16 as i16 as f64;
+		let y = ((lparam >> 16) & 0xffff) as u16 as i16 as f64;
+		(x + self.screen.left, y + self.screen.top)
+	}
+
+	fn label_rect(&self, t: &Thumb) -> Option<Rect> {
+		let s = self.dpi / 96.0;
+		if t.cur.w() < 70.0 * s {
+			return None;
+		}
+		let top = t.cur.bottom + 4.0 * s;
+		let h = 18.0 * s;
+		if top + h > self.screen.bottom {
+			return None;
+		}
+		Some(Rect::new(t.cur.left, top, t.cur.right, top + h))
+	}
+
+	fn hit_thumb(&self, x: f64, y: f64) -> Option<usize> {
+		for (i, t) in self.thumbs.iter().enumerate().rev() {
+			if t.cur.inflate(2.0).contains(x, y) {
+				return Some(i);
+			}
+			if let Some(lr) = self.label_rect(t) {
+				if lr.inflate(2.0).contains(x, y) {
+					return Some(i);
+				}
+			}
+		}
+		None
+	}
+
+	fn update_cursor(&self) {
+		let hand =
+			self.hover_thumb.is_some() || self.hover_mini.is_some() || self.hover_card.is_some();
+		let id = if hand { IDC_HAND } else { IDC_ARROW };
+		unsafe {
+			SetCursor(LoadCursorW(0, make_int_resource(id)));
+		}
+	}
+
+	fn on_mouse_move(&mut self, lparam: LPARAM) {
+		let (x, y) = self.mouse_pos(lparam);
+
+		let mini = self.hit_mini(x, y);
+		let (hover_mini, hover_card) = match mini {
+			Some((d, Some(t))) => (Some((d, t)), None),
+			Some((d, None)) => (None, Some(d)),
+			None => (None, None),
+		};
+		let hover_thumb = if mini.is_none() {
+			self.hit_thumb(x, y)
+		} else {
+			None
+		};
+
+		if hover_thumb != self.hover_thumb
+			|| hover_mini != self.hover_mini
+			|| hover_card != self.hover_card
+		{
+			self.hover_thumb = hover_thumb;
+			self.hover_mini = hover_mini;
+			self.hover_card = hover_card;
+			self.apply_mini_thumbs();
+			self.update_cursor();
+			self.invalidate();
+		}
+	}
+
+	fn on_lbutton_down(&mut self, lparam: LPARAM) {
+		if self.exit_started() {
+			return;
+		}
+		let (x, y) = self.mouse_pos(lparam);
+
+		// A window inside a desktop miniature: jump straight there.
+		if let Some((d, Some(t))) = self.hit_mini(x, y) {
+			if let Some(win) = self.minis.get(d).and_then(|m| m.thumbs.get(t)) {
+				let win = win.win.clone();
+				self.activate_window(&win);
+			}
+			return;
+		}
+		// The card or its label: preview that desktop.
+		if let Some((d, None)) = self.hit_mini(x, y) {
+			self.set_view(d);
+			return;
+		}
+		if let Some(i) = self.hit_thumb(x, y) {
+			self.begin_exit(Some(i));
+		} else if self.strip.contains(x, y) {
+			// Clicks on empty strip space do nothing.
+		} else {
+			self.begin_exit(None);
+		}
+	}
+
+	fn on_wheel(&mut self, wparam: WPARAM) {
+		if self.exit_started() || self.desktops.list.len() < 2 {
+			return;
+		}
+		let delta = ((wparam >> 16) & 0xffff) as u16 as i16 as i32;
+		let step: isize = if delta > 0 { -1 } else { 1 };
+		let target = self.view as isize + step;
+		if target >= 0 && (target as usize) < self.desktops.list.len() {
+			self.set_view(target as usize);
+		}
+	}
+
+	fn on_key(&mut self, vk: WPARAM) {
+		if self.exit_started() {
+			return;
+		}
+		match vk {
+			VK_ESCAPE => self.begin_exit(None),
+			VK_LEFT => self.set_view(self.view.saturating_sub(1)),
+			VK_RIGHT => {
+				let next = (self.view + 1).min(self.desktops.list.len().saturating_sub(1));
+				self.set_view(next);
+			}
+			_ => {}
+		}
+	}
+
+	/* -------------------------------------------------------------- */
+	/* Painting														*/
+	/* -------------------------------------------------------------- */
+
+	fn on_paint(&mut self) {
+		let mut ps = PAINTSTRUCT::default();
+		let hdc = unsafe { BeginPaint(self.hwnd, &mut ps) };
+		if hdc == 0 {
+			return;
+		}
+		let c = Canvas {
+			hdc,
+			dpi: self.dpi,
+			origin: (self.screen.left, self.screen.top),
+		};
+		c.fill(self.screen, THEME.bg);
+
+		let exiting = self.exit_started();
+		if !exiting {
+			self.paint_strip(&c);
+			self.paint_header(&c);
+			if self.thumbs.is_empty() {
+				self.paint_empty(&c);
+			}
+		}
+		for i in 0..self.thumbs.len() {
+			self.paint_thumb(&c, i);
+		}
+
+		unsafe {
+			EndPaint(self.hwnd, &ps);
+		}
+	}
+
+	fn paint_strip(&self, c: &Canvas) {
+		let s = self.dpi / 96.0;
+		c.fill(self.strip, THEME.strip);
+		c.fill(
+			Rect::new(
+				self.strip.right - 1.0,
+				self.strip.top,
+				self.strip.right,
+				self.strip.bottom,
+			),
+			THEME.line,
+		);
+		c.text(
+			self.fonts.header,
+			Rect::new(
+				self.strip.left + 20.0 * s,
+				self.screen.top + 22.0 * s,
+				self.strip.right - 20.0 * s,
+				self.screen.top + 42.0 * s,
+			),
+			"DESKTOPS",
+			THEME.faint,
+			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+		);
+
+		for (di, m) in self.minis.iter().enumerate() {
+			let selected = m.desktop == self.view;
+			let hovered = self.hover_card == Some(di);
+			let count = self.win_count(m.desktop);
+
+			// Label: number badge, name, window count / current marker.
+			let badge = Rect::from_xywh(
+				m.label.left,
+				m.label.top + (m.label.h() - 16.0 * s) * 0.5,
+				16.0 * s,
+				16.0 * s,
+			);
+			c.fill_round(
+				badge,
+				4.0 * s,
+				if selected {
+					THEME.accent
+				} else if hovered {
+					THEME.badge
+				} else {
+					THEME.row_hover
+				},
+			);
+			c.text(
+				self.fonts.small,
+				badge,
+				&format!("{}", di + 1),
+				if selected { THEME.bg } else { THEME.dim },
+				DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+			);
+
+			let name_x = badge.right + 7.0 * s;
+			let right = m.label.right;
+			let tag = if m.desktop == self.desktops.current {
+				format!("{} · current", plural(count))
+			} else {
+				plural(count)
+			};
+			c.text(
+				self.fonts.small,
+				Rect::new(name_x, m.label.top, right - 86.0 * s, m.label.bottom),
+				&self.desktops.list[m.desktop].name,
+				if selected || hovered {
+					THEME.text
+				} else {
+					THEME.dim
+				},
+				DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+			);
+			c.text(
+				self.fonts.small,
+				Rect::new(right - 100.0 * s, m.label.top, right, m.label.bottom),
+				&tag,
+				THEME.faint,
+				DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+			);
+
+			// The miniature itself: a scaled copy of the desktop's layout.
+			c.fill_round(m.card, 5.0 * s, THEME.bg);
+			for (ti, t) in m.thumbs.iter().enumerate() {
+				if let Some(cap) = &t.capture {
+					cap.draw(c.hdc, c.client(t.rect));
+				} else if t.dwm.is_none() {
+					c.fill(t.rect, THEME.card);
+					let side = (t.rect.w().min(t.rect.h()) * 0.6).min(18.0 * s);
+					if t.win.icon != 0 && side >= 10.0 * s {
+						c.icon(
+							t.win.icon,
+							Rect::from_xywh(
+								t.rect.center().0 - side * 0.5,
+								t.rect.center().1 - side * 0.5,
+								side,
+								side,
+							),
+						);
+					}
+				}
+				if self.hover_mini == Some((di, ti)) {
+					c.stroke_round(t.rect.inflate(1.5 * s), 2.0 * s, 1.5, THEME.accent);
+				}
+			}
+			if m.thumbs.is_empty() {
+				c.text(
+					self.fonts.small,
+					Rect::new(
+						m.card.left,
+						m.card.center().1 - 8.0 * s,
+						m.card.right,
+						m.card.center().1 + 10.0 * s,
+					),
+					"No windows",
+					THEME.faint,
+					DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+				);
+			}
+			let border = if selected {
+				THEME.accent
+			} else if hovered {
+				THEME.dim
+			} else {
+				THEME.border
+			};
+			c.stroke_round(
+				m.card.inflate(1.5 * s),
+				5.0 * s,
+				if selected { 2.0 } else { 1.0 },
+				border,
+			);
+		}
+
+		let mut y = self.screen.bottom - 98.0 * s;
+		c.hline(
+			self.strip.left + 20.0 * s,
+			self.strip.right - 20.0 * s,
+			y - 14.0 * s,
+			THEME.line,
+		);
+		for line in [
+			"Scroll or \u{2190} \u{2192}  switch desktop",
+			"Click a window to jump to it",
+			"Esc  close",
+		] {
+			c.text(
+				self.fonts.small,
+				Rect::new(
+					self.strip.left + 20.0 * s,
+					y,
+					self.strip.right - 20.0 * s,
+					y + 18.0 * s,
+				),
+				line,
+				THEME.faint,
+				DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+			);
+			y += 18.0 * s;
+		}
+	}
+	fn paint_header(&self, c: &Canvas) {
+		let s = self.dpi / 96.0;
+		let top = self.screen.top + 20.0 * s;
+		let h = 28.0 * s;
+		let left = self.container.left;
+		let right = self.container.right;
+
+		c.fill_round(
+			Rect::from_xywh(left, top + h * 0.5 - 3.5 * s, 7.0 * s, 7.0 * s),
+			4.0 * s,
+			THEME.accent,
+		);
+		c.text(
+			self.fonts.name,
+			Rect::new(left + 16.0 * s, top, right, top + h),
+			&self.desktops.list[self.view].name,
+			THEME.text,
+			DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+		);
+		let count = self.win_count(self.view);
+		c.text(
+			self.fonts.small,
+			Rect::new(left, top, right, top + h),
+			&plural(count),
+			THEME.faint,
+			DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+		);
+	}
+
+	fn paint_empty(&self, c: &Canvas) {
+		let s = self.dpi / 96.0;
+		let cy = self.container.center().1;
+		c.text(
+			self.fonts.name,
+			Rect::new(self.container.left, cy - 30.0 * s, self.container.right, cy),
+			"No windows on this desktop",
+			THEME.dim,
+			DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+		);
+		c.text(
+			self.fonts.small,
+			Rect::new(self.container.left, cy, self.container.right, cy + 24.0 * s),
+			"Scroll to another desktop, or press Esc to close",
+			THEME.faint,
+			DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+		);
+	}
+
+	fn paint_thumb(&self, c: &Canvas, i: usize) {
+		let t = &self.thumbs[i];
+		if let Some(cap) = &t.capture {
+			cap.draw(c.hdc, c.client(t.cur));
+		} else if t.dwm.is_none() {
+			self.paint_placeholder(c, t);
+		}
+
+		let s = self.dpi / 96.0;
+		let chosen = self.anim.as_ref().and_then(|a| a.chosen);
+		let hot = self.hover_thumb == Some(i) || chosen == Some(i);
+		if hot {
+			c.stroke_round(t.cur.inflate(2.5 * s), 9.0 * s, 2.0, THEME.accent);
+		} else if t.cur.w() > 8.0 * s {
+			c.stroke_round(t.cur.inflate(1.5 * s), 9.0 * s, 1.0, THEME.border);
+		}
+
+		if !self.exit_started() {
+			if let Some(lr) = self.label_rect(t) {
+				let mut x = lr.left + 1.0 * s;
+				let icon_size = 15.0 * s;
+				if t.win.icon != 0 && lr.w() > 90.0 * s {
+					c.icon(
+						t.win.icon,
+						Rect::from_xywh(
+							x,
+							lr.top + (lr.h() - icon_size) * 0.5,
+							icon_size,
+							icon_size,
+						),
+					);
+					x += icon_size + 6.0 * s;
+				}
+				c.text(
+					self.fonts.small,
+					Rect::new(x, lr.top, lr.right, lr.bottom),
+					&t.win.title,
+					if hot { THEME.text } else { THEME.dim },
+					DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+				);
+			}
+		}
+	}
+
+	fn paint_placeholder(&self, c: &Canvas, t: &Thumb) {
+		let s = self.dpi / 96.0;
+		c.fill_round(t.cur, 8.0 * s, THEME.card);
+		let size = (t.cur.w().min(t.cur.h()) * 0.35).clamp(16.0, 64.0 * s);
+		if t.win.icon != 0 {
+			c.icon(
+				t.win.icon,
+				Rect::from_xywh(
+					t.cur.center().0 - size * 0.5,
+					t.cur.center().1 - size * 0.5,
+					size,
+					size,
+				),
+			);
+		}
+		if t.cur.w() > 120.0 * s && t.cur.h() > 70.0 * s {
+			c.text(
+				self.fonts.small,
+				Rect::new(
+					t.cur.left + 8.0 * s,
+					t.cur.center().1 + size * 0.6,
+					t.cur.right - 8.0 * s,
+					t.cur.center().1 + size * 0.6 + 18.0 * s,
+				),
+				if t.win.iconic {
+					"Minimised window"
+				} else {
+					"Preview unavailable"
+				},
+				THEME.faint,
+				DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+			);
+		}
+	}
+}
+
+fn plural(n: usize) -> String {
+	if n == 1 {
+		"1 window".to_string()
+	} else {
+		format!("{n} windows")
+	}
+}
+
+/// Best effort foreground activation. Windows refuses `SetForegroundWindow`
+/// from a background process, so attach to the current foreground thread and
+/// (if still needed) tap Alt, which is the documented reset for the foreground
+/// lock timeout.
+unsafe fn force_foreground(hwnd: HWND) {
+	if SetForegroundWindow(hwnd) != 0 && GetForegroundWindow() == hwnd {
+		SetFocus(hwnd);
+		return;
+	}
+	let fg = GetForegroundWindow();
+	let mut fg_pid = 0u32;
+	let fg_thread = if fg != 0 {
+		GetWindowThreadProcessId(fg, &mut fg_pid)
+	} else {
+		0
+	};
+	let me = GetCurrentThreadId();
+	let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, 1) != 0;
+	BringWindowToTop(hwnd);
+	SetForegroundWindow(hwnd);
+	SetFocus(hwnd);
+	if attached {
+		AttachThreadInput(me, fg_thread, 0);
+	}
+	if GetForegroundWindow() != hwnd {
+		keybd_event(0x12 /* VK_MENU */, 0, 0, 0);
+		keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0);
+		SetForegroundWindow(hwnd);
+		SetFocus(hwnd);
+	}
+	if GetForegroundWindow() != hwnd {
+		SwitchToThisWindow(hwnd, 0);
+		SetFocus(hwnd);
+	}
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+	if IN_WNDPROC.swap(true, Ordering::Relaxed) {
+		return DefWindowProcW(hwnd, msg, wp, lp);
+	}
+	let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+	let result = if ptr.is_null() {
+		DefWindowProcW(hwnd, msg, wp, lp)
+	} else {
+		let app = &mut *ptr;
+		match msg {
+			WM_PAINT => {
+				app.on_paint();
+				0
+			}
+			WM_ERASEBKGND => 1,
+			WM_MOUSEMOVE => {
+				app.on_mouse_move(lp);
+				0
+			}
+			WM_LBUTTONDOWN => {
+				app.on_lbutton_down(lp);
+				0
+			}
+			WM_RBUTTONDOWN => {
+				app.begin_exit(None);
+				0
+			}
+			WM_MOUSEWHEEL => {
+				app.on_wheel(wp);
+				0
+			}
+			WM_KEYDOWN | WM_SYSKEYDOWN => {
+				app.on_key(wp);
+				0
+			}
+			WM_SETCURSOR => {
+				app.update_cursor();
+				1
+			}
+			WM_CLOSE => {
+				app.begin_exit(None);
+				0
+			}
+			WM_DESTROY => {
+				PostQuitMessage(0);
+				0
+			}
+			WM_NCDESTROY => {
+				SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+				DefWindowProcW(hwnd, msg, wp, lp)
+			}
+			_ => DefWindowProcW(hwnd, msg, wp, lp),
+		}
+	};
+	IN_WNDPROC.store(false, Ordering::Relaxed);
+	result
+}

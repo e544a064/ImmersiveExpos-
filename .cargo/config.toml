@@ -1,0 +1,4 @@
+# Static CRT so the resulting .exe is a single self-contained portable binary.
+# Comment this out if you prefer the default (dynamic VC runtime) linkage.
+[build]
+rustflags = ["-C", "target-feature=+crt-static"]

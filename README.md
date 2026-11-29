@@ -1,0 +1,187 @@
+# taskview2
+
+A spatial, Task View–like window switcher for Windows, written in pure Rust with
+**no third-party crates** — just a small hand-written Win32 layer.
+
+![taskview2](docs/screenshot.png)
+
+## What it does
+
+Opening `taskview2` puts a full-screen overlay over the monitor the cursor is on
+and shows every top-level window as a **live DWM thumbnail**:
+
+* Thumbnails start **exactly where their windows are**, at their real size and
+  with the same stacking order.
+* They then animate (ease-in/ease-out) into a packed layout that satisfies, in
+  priority order:
+  1. every thumbnail is fully visible and nothing overlaps;
+  2. one single scale factor is used, so relative window sizes are preserved
+     (a small Explorer stays small next to a big Firefox);
+  3. the thumbnails are as large as possible;
+  4. they move as little as possible — the layout tries to keep each thumbnail
+     near the window it stands for.
+* Virtual desktops are shown **on the left as live miniature previews**: every
+  card is a scaled copy of the exact layout you would get after navigating to
+  that desktop, with live window thumbnails inside. The card for the desktop
+  being viewed is highlighted, and the real current desktop is marked.
+* **Mouse wheel** (or ← / →) switches the view to the previous/next virtual
+  desktop, without switching the actual desktop. Windows on other desktops are
+  shown live too.
+* **Click a card** to preview that desktop. **Click a window inside a
+  miniature** to jump straight to that desktop and focus that window in one go.
+* **Clicking a thumbnail** reverses the animation (the clicked thumbnail is
+  raised to the top of the z-order and the others dim slightly), then the app
+  exits and the corresponding window is focused — switching virtual desktops
+  first if necessary. Minimised windows are restored.
+* **Esc**, **right-click** or clicking the background plays the reverse
+  animation and closes the overlay without changing focus.
+
+## Build
+
+Requires Rust 1.82+ on Windows and either the MSVC toolchain (Visual Studio
+Build Tools with the C++ workload) or MinGW-w64 (the `x86_64-pc-windows-gnu`
+target).
+
+```powershell
+cargo build --release
+# or, to pick a working linker automatically:
+.\build.ps1
+```
+
+The result is one self-contained executable (~460 KB). `.cargo/config.toml`
+enables the static CRT, so the exe needs no redistributable and no DLLs of its
+own; it only imports DLLs that ship with Windows.
+
+### Diagnostics
+
+```powershell
+taskview2 --list      # desktops, windows and why other windows were ignored
+```
+
+```
+OPTIONS
+  -l, --list            print desktops and windows, then exit
+  -d, --desktop <N>     open showing desktop N (1 based)
+      --duration <ms>   animation duration (default 420)
+      --hold <ms>       pause before the intro animation (default 80)
+      --gap <px>        space between thumbnails (default 24)
+      --strip <px>      width of the desktop strip (default 300)
+  -h, --help            show help
+```
+
+Set the `TASKVIEW_DEBUG` environment variable to a file path to log the computed
+layout (scale, positions, original positions) for every view.
+
+## How the layout is computed
+
+For every window we know its rectangle. The solver receives, per window, the
+scaled size and the original centre ("home"), plus the usable area next to the
+desktop strip.
+
+The maximum scale is found by binary search. For a candidate scale several
+packers build a non-overlapping arrangement:
+
+1. **Greedy nearest-home** — place rectangles largest first, at the free
+   candidate position closest to their home. Candidates come from the edges of
+   already placed rectangles and the workspace corners, which produces flush,
+   grid-like packings and keeps movement small.
+2. **Size-aware line packing** — group windows into rows (tallest first) or
+   columns (widest first), order each line by the windows' original positions
+   and place each line near its members' homes. This is what turns several
+   maximised windows into a tidy grid.
+3. **Spatial shelf packing** — rows/columns ordered purely by original position,
+   a fallback when sizes are very mixed.
+
+The valid layout with the least total movement wins. At the winning scale a
+force-directed **relaxation** then pulls every rectangle towards its home while
+pushing overlapping neighbours apart, seeded from the conventional layouts; if
+the relaxed result is valid and moved less, it is used. Finally each rectangle
+is slid towards its home as far as it can go without overlapping anything.
+
+Thumbnails are never scaled above 1:1 — the overlay never magnifies a window
+bigger than it really is.
+
+The same solver builds every desktop preview card in the left strip: the
+resulting layout is scaled down as a whole, so a miniature is literally the
+view you get after navigating there.
+
+Unit tests cover the invariants (all inside, no overlap, common scale,
+order-independent random cases) and the quality of typical arrangements.
+
+## How the animation works
+
+DWM thumbnails are drawn by the compositor; the app updates their destination
+rectangles every frame and calls `DwmFlush()` to stay in sync with vsync.
+Positions are interpolated with a cubic ease-in-out. The intro starts from the
+windows' real rectangles (with an optional short hold so you can see that
+starting state); the reverse animation returns every thumbnail to its window's
+rectangle, so hiding the overlay at the end is seamless. Cross-desktop view
+changes fade the new thumbnails in via the DWM thumbnail opacity.
+
+## Virtual desktops
+
+* Window membership comes from the documented `IVirtualDesktopManager` COM
+  interface.
+* The ordered desktop list and desktop names are read from Explorer's
+  `HKCU\...\Explorer\VirtualDesktops` registry values, which are stable across
+  Windows builds.
+* Switching desktops uses the shell's own `Win+Ctrl+Left/Right` shortcut instead
+  of undocumented COM vtables whose IIDs change between Windows versions. This
+  is why switching can take a few hundred milliseconds per desktop and animates
+  the real desktop switch before the target window is focused.
+
+## Known limits / design notes
+
+* **Windows only.** "Portable" here means a single self-contained `.exe`, not a
+  cross-platform program; a Task View clone inherently needs Win32/DWM.
+* Only the monitor under the cursor is covered. Windows on other monitors are
+  included in the layout; their thumbnails start from the nearest visible
+  position.
+* The window list is a snapshot taken when the overlay opens; windows opened or
+  closed while it is up are not tracked.
+* Every miniature uses its own live DWM thumbnail per window. To keep resource
+  usage bounded the app registers at most ~240 of them and draws simple
+  silhouettes beyond that; the miniature layouts themselves are computed once
+  from the same snapshot.
+* DWM thumbnails are composited **above** the destination window's own painting,
+  so the app draws title labels and borders in the gaps around the thumbnails
+  rather than on top of them.
+* The stacking order of DWM thumbnails follows the order in which they were
+  registered, which is used to reproduce the real z-order and to raise the
+  clicked thumbnail.
+* Minimised windows have no live DWM thumbnail; a `PrintWindow` snapshot is used
+  when one can be captured, otherwise a placeholder card with the app icon is
+  shown.
+* Windows "pinned to all desktops" appear on every desktop view.
+* Windows may refuse foreground activation when the app is started from a
+  background process; clicking a thumbnail always selects it, while keyboard
+  shortcuts need the overlay to be focused (it is when launched normally).
+* There is no desktop-creation UI or drag-and-drop; this is a switcher, not a
+  replacement for the shell's Task View.
+
+## Source map
+
+| file | purpose |
+| --- | --- |
+| `src/main.rs` | CLI, COM lifetime, diagnostics |
+| `src/ffi.rs` | hand-written Win32/DWM/COM bindings and constants |
+| `src/ui.rs` | overlay window, state machine, animation, input, painting |
+| `src/layout.rs` | the layout solver (pure, unit-tested) |
+| `src/desktops.rs` | virtual desktops: registry list, membership, switching |
+| `src/topwin.rs` | top-level window enumeration and filtering |
+| `src/thumbs.rs` | DWM thumbnails and the capture fallback |
+| `src/draw.rs` | GDI canvas, colours, fonts |
+| `src/util.rs` | `Rect`, `GUID`, easing and colour helpers |
+
+## Development
+
+```powershell
+# If your default host target has no C linker (e.g. MinGW only), add
+# --target x86_64-pc-windows-gnu to the cargo commands below.
+cargo test                     # layout invariants and random cases
+cargo run -- --list
+$env:TASKVIEW_DEBUG="$PWD\layout.log"; cargo run
+```
+
+`tools/diff.py` compares a desktop screenshot with the overlay's first frame to
+verify that thumbnails start exactly on their windows.

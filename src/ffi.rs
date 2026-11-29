@@ -1,0 +1,555 @@
+//! Minimal hand-written Win32 bindings. Only what this application needs, so
+//! the program has no third party dependencies and builds into one portable exe.
+#![allow(non_snake_case, non_upper_case_globals, dead_code, clippy::all)]
+
+use crate::util::GUID;
+use core::ffi::c_void;
+
+pub type BOOL = i32;
+pub type HWND = isize;
+pub type HDC = isize;
+pub type HBITMAP = isize;
+pub type HBRUSH = isize;
+pub type HPEN = isize;
+pub type HFONT = isize;
+pub type HICON = isize;
+pub type HMONITOR = isize;
+pub type HINSTANCE = isize;
+pub type HKEY = isize;
+pub type HMENU = isize;
+pub type HGDIOBJ = isize;
+pub type HTHUMBNAIL = isize;
+pub type LRESULT = isize;
+pub type WPARAM = usize;
+pub type LPARAM = isize;
+pub type HRESULT = i32;
+pub type LPCWSTR = *const u16;
+pub type LPVOID = *mut c_void;
+
+pub type WNDPROC = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
+pub type WNDENUMPROC = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
+pub struct RECT {
+	pub left: i32,
+	pub top: i32,
+	pub right: i32,
+	pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct POINT {
+	pub x: i32,
+	pub y: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct SIZE {
+	pub cx: i32,
+	pub cy: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct MONITORINFO {
+	pub cbSize: u32,
+	pub rcMonitor: RECT,
+	pub rcWork: RECT,
+	pub dwFlags: u32,
+}
+
+/// Classic 44 byte layout. Windows accepts a shorter `length` than its own
+/// struct size, which keeps this compatible with the extra field newer builds
+/// appended.
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct WINDOWPLACEMENT {
+	pub length: u32,
+	pub flags: u32,
+	pub showCmd: u32,
+	pub ptMinPosition: POINT,
+	pub ptMaxPosition: POINT,
+	pub rcNormalPosition: RECT,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct MSG {
+	pub hwnd: HWND,
+	pub message: u32,
+	pub wParam: WPARAM,
+	pub lParam: LPARAM,
+	pub time: u32,
+	pub pt: POINT,
+	pub lPrivate: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct PAINTSTRUCT {
+	pub hdc: HDC,
+	pub fErase: BOOL,
+	pub rcPaint: RECT,
+	pub fRestore: BOOL,
+	pub fIncUpdate: BOOL,
+	pub rgbReserved: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct CREATESTRUCTW {
+	pub lpCreateParams: LPVOID,
+	pub hInstance: HINSTANCE,
+	pub hMenu: HMENU,
+	pub hwndParent: HWND,
+	pub cy: i32,
+	pub cx: i32,
+	pub y: i32,
+	pub x: i32,
+	pub style: u32,
+	pub lpszName: LPCWSTR,
+	pub lpszClass: LPCWSTR,
+	pub dwExStyle: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WNDCLASSEXW {
+	pub cbSize: u32,
+	pub style: u32,
+	pub lpfnWndProc: Option<WNDPROC>,
+	pub cbClsExtra: i32,
+	pub cbWndExtra: i32,
+	pub hInstance: HINSTANCE,
+	pub hIcon: HICON,
+	pub hCursor: HICON,
+	pub hbrBackground: HBRUSH,
+	pub lpszMenuName: LPCWSTR,
+	pub lpszClassName: LPCWSTR,
+	pub hIconSm: HICON,
+}
+
+impl Default for WNDCLASSEXW {
+	fn default() -> Self {
+		WNDCLASSEXW {
+			cbSize: core::mem::size_of::<WNDCLASSEXW>() as u32,
+			style: 0,
+			lpfnWndProc: None,
+			cbClsExtra: 0,
+			cbWndExtra: 0,
+			hInstance: 0,
+			hIcon: 0,
+			hCursor: 0,
+			hbrBackground: 0,
+			lpszMenuName: core::ptr::null(),
+			lpszClassName: core::ptr::null(),
+			hIconSm: 0,
+		}
+	}
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct DWM_THUMBNAIL_PROPERTIES {
+	pub dwFlags: u32,
+	pub rcDestination: RECT,
+	pub rcSource: RECT,
+	pub opacity: u8,
+	pub fVisible: BOOL,
+	pub fSourceClientAreaOnly: BOOL,
+}
+
+pub const DWM_TNP_RECTDESTINATION: u32 = 0x0000_0001;
+pub const DWM_TNP_RECTSOURCE: u32 = 0x0000_0002;
+pub const DWM_TNP_OPACITY: u32 = 0x0000_0004;
+pub const DWM_TNP_VISIBLE: u32 = 0x0000_0008;
+pub const DWM_TNP_SOURCECLIENTAREAONLY: u32 = 0x0000_0010;
+
+pub const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+pub const DWMWA_CLOAKED: u32 = 14;
+
+pub const S_OK: HRESULT = 0;
+
+/* ------------------------------------------------------------------ */
+/* Virtual desktop COM interfaces									  */
+/* ------------------------------------------------------------------ */
+
+#[repr(C)]
+pub struct IVirtualDesktopManagerVtbl {
+	pub QueryInterface: unsafe extern "system" fn(
+		*mut IVirtualDesktopManager,
+		*const GUID,
+		*mut *mut c_void,
+	) -> HRESULT,
+	pub AddRef: unsafe extern "system" fn(*mut IVirtualDesktopManager) -> u32,
+	pub Release: unsafe extern "system" fn(*mut IVirtualDesktopManager) -> u32,
+	pub IsWindowOnCurrentVirtualDesktop: unsafe extern "system" fn(*mut IVirtualDesktopManager, HWND, *mut BOOL) -> HRESULT,
+	pub GetWindowDesktopId: unsafe extern "system" fn(*mut IVirtualDesktopManager, HWND, *mut GUID) -> HRESULT,
+	pub MoveWindowToDesktop: unsafe extern "system" fn(*mut IVirtualDesktopManager, HWND, *const GUID) -> HRESULT,
+}
+
+#[repr(C)]
+pub struct IVirtualDesktopManager {
+	pub vtbl: *const IVirtualDesktopManagerVtbl,
+}
+
+pub const CLSID_VirtualDesktopManager: GUID = GUID {
+	d1: 0xAA50_9086,
+	d2: 0x5CA9,
+	d3: 0x4C25,
+	d4: [0x8F, 0x95, 0x58, 0x9D, 0x3C, 0x07, 0xB4, 0x8A],
+};
+pub const IID_IVirtualDesktopManager: GUID = GUID {
+	d1: 0xA5CD_92FF,
+	d2: 0x29BE,
+	d3: 0x454C,
+	d4: [0x8D, 0x04, 0xD8, 0x28, 0x79, 0xFB, 0x3F, 0x1B],
+};
+pub const CLSCTX_ALL: u32 = 0x17;
+pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+/* ------------------------------------------------------------------ */
+/* Constants														   */
+/* ------------------------------------------------------------------ */
+
+pub const WM_NCCREATE: u32 = 0x0081;
+pub const WM_NCDESTROY: u32 = 0x0082;
+pub const WM_DESTROY: u32 = 0x0002;
+pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_QUIT: u32 = 0x0012;
+pub const WM_PAINT: u32 = 0x000F;
+pub const WM_ERASEBKGND: u32 = 0x0014;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+pub const WM_MOUSEWHEEL: u32 = 0x020A;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_SYSKEYDOWN: u32 = 0x0104;
+pub const WM_SETCURSOR: u32 = 0x0020;
+pub const WM_GETICON: u32 = 0x007F;
+pub const WM_CAPTURECHANGED: u32 = 0x0215;
+
+pub const GWLP_USERDATA: i32 = -21;
+pub const GWL_EXSTYLE: i32 = -20;
+pub const GCLP_HICON: i32 = -14;
+pub const GCLP_HICONSM: i32 = -34;
+
+pub const WS_POPUP: u32 = 0x8000_0000;
+pub const WS_EX_TOPMOST: u32 = 0x0000_0008;
+pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+pub const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+
+pub const HWND_TOPMOST: HWND = -1;
+pub const SWP_NOMOVE: u32 = 0x0002;
+pub const SWP_NOSIZE: u32 = 0x0001;
+pub const SWP_SHOWWINDOW: u32 = 0x0040;
+pub const SWP_NOACTIVATE: u32 = 0x0010;
+
+pub const SW_HIDE: i32 = 0;
+pub const SW_SHOW: i32 = 5;
+pub const SW_SHOWNORMAL: i32 = 1;
+pub const SW_RESTORE: i32 = 9;
+
+pub const PM_REMOVE: u32 = 0x0001;
+
+pub const SMTO_ABORTIFHUNG: u32 = 0x0002;
+pub const ICON_SMALL: i32 = 0;
+pub const ICON_SMALL2: i32 = 2;
+
+pub const VK_ESCAPE: usize = 0x1B;
+pub const VK_LEFT: usize = 0x25;
+pub const VK_RIGHT: usize = 0x27;
+pub const VK_TAB: usize = 0x09;
+pub const VK_LWIN: u8 = 0x5B;
+pub const VK_CONTROL: u8 = 0x11;
+pub const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+pub const KEYEVENTF_KEYUP: u32 = 0x0002;
+
+pub const IDC_ARROW: usize = 32512;
+pub const IDC_HAND: usize = 32649;
+
+pub const DT_LEFT: u32 = 0x0000;
+pub const DT_RIGHT: u32 = 0x0002;
+pub const DT_CENTER: u32 = 0x0001;
+pub const DT_TOP: u32 = 0x0000;
+pub const DT_VCENTER: u32 = 0x0004;
+pub const DT_SINGLELINE: u32 = 0x0020;
+pub const DT_NOPREFIX: u32 = 0x0800;
+pub const DT_END_ELLIPSIS: u32 = 0x8000;
+pub const DT_WORDBREAK: u32 = 0x0010;
+
+pub const TRANSPARENT: i32 = 1;
+pub const FW_NORMAL: i32 = 400;
+pub const FW_SEMIBOLD: i32 = 600;
+pub const FW_BOLD: i32 = 700;
+pub const CLEARTYPE_QUALITY: u32 = 5;
+pub const DEFAULT_CHARSET: u32 = 1;
+pub const DEFAULT_PITCH: u32 = 0;
+
+pub const NULL_BRUSH: i32 = 5;
+pub const NULL_PEN: i32 = 8;
+
+pub const HALFTONE: i32 = 4;
+pub const SRCCOPY: u32 = 0x00CC_0020;
+pub const DI_NORMAL: u32 = 0x0003;
+pub const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+
+pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
+pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+
+pub const ERROR_SUCCESS: i32 = 0;
+pub const HKEY_CURRENT_USER: HKEY = 0x8000_0001u32 as i32 as HKEY;
+pub const KEY_READ: u32 = 0x20019;
+pub const REG_SZ: u32 = 1;
+pub const REG_BINARY: u32 = 3;
+
+pub const MA_ACTIVATE: isize = 1;
+
+/* ------------------------------------------------------------------ */
+/* Imports															 */
+/* ------------------------------------------------------------------ */
+
+#[link(name = "kernel32")]
+extern "system" {
+	pub fn GetModuleHandleW(name: LPCWSTR) -> HINSTANCE;
+	pub fn GetCurrentProcessId() -> u32;
+	pub fn GetCurrentThreadId() -> u32;
+	pub fn GetTickCount64() -> u64;
+}
+
+#[link(name = "user32")]
+extern "system" {
+	pub fn SetProcessDpiAwarenessContext(ctx: isize) -> BOOL;
+	pub fn GetDpiForWindow(hwnd: HWND) -> u32;
+	pub fn GetCursorPos(pt: *mut POINT) -> BOOL;
+	pub fn MonitorFromPoint(pt: POINT, flags: u32) -> HMONITOR;
+	pub fn GetMonitorInfoW(mon: HMONITOR, mi: *mut MONITORINFO) -> BOOL;
+	pub fn EnumWindows(cb: WNDENUMPROC, lparam: LPARAM) -> BOOL;
+	pub fn IsWindow(hwnd: HWND) -> BOOL;
+	pub fn IsWindowVisible(hwnd: HWND) -> BOOL;
+	pub fn IsIconic(hwnd: HWND) -> BOOL;
+	pub fn GetWindowRect(hwnd: HWND, r: *mut RECT) -> BOOL;
+	pub fn GetWindowPlacement(hwnd: HWND, wp: *mut WINDOWPLACEMENT) -> BOOL;
+	pub fn GetWindowTextW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
+	pub fn GetWindowTextLengthW(hwnd: HWND) -> i32;
+	pub fn GetClassNameW(hwnd: HWND, buf: *mut u16, max: i32) -> i32;
+	pub fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
+	pub fn SetWindowLongPtrW(hwnd: HWND, index: i32, value: isize) -> isize;
+	pub fn GetClassLongPtrW(hwnd: HWND, index: i32) -> usize;
+	pub fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32;
+	pub fn SendMessageTimeoutW(
+		hwnd: HWND,
+		msg: u32,
+		wparam: WPARAM,
+		lparam: LPARAM,
+		flags: u32,
+		timeout: u32,
+		result: *mut usize,
+	) -> LRESULT;
+	pub fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
+	pub fn CreateWindowExW(
+		exstyle: u32,
+		class: LPCWSTR,
+		name: LPCWSTR,
+		style: u32,
+		x: i32,
+		y: i32,
+		w: i32,
+		h: i32,
+		parent: HWND,
+		menu: HMENU,
+		instance: HINSTANCE,
+		param: LPVOID,
+	) -> HWND;
+	pub fn DestroyWindow(hwnd: HWND) -> BOOL;
+	pub fn DefWindowProcW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT;
+	pub fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
+	pub fn ShowWindowAsync(hwnd: HWND, cmd: i32) -> BOOL;
+	pub fn SetForegroundWindow(hwnd: HWND) -> BOOL;
+	pub fn GetForegroundWindow() -> HWND;
+	pub fn BringWindowToTop(hwnd: HWND) -> BOOL;
+	pub fn AttachThreadInput(id_attach: u32, id_attach_to: u32, attach: BOOL) -> BOOL;
+	pub fn SwitchToThisWindow(hwnd: HWND, alt_tab: BOOL);
+	pub fn SetWindowPos(
+		hwnd: HWND,
+		after: HWND,
+		x: i32,
+		y: i32,
+		cx: i32,
+		cy: i32,
+		flags: u32,
+	) -> BOOL;
+	pub fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> i32;
+	pub fn PeekMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32, remove: u32) -> BOOL;
+	pub fn TranslateMessage(msg: *const MSG) -> BOOL;
+	pub fn DispatchMessageW(msg: *const MSG) -> LRESULT;
+	pub fn PostQuitMessage(code: i32);
+	pub fn InvalidateRect(hwnd: HWND, r: *const RECT, erase: BOOL) -> BOOL;
+	pub fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
+	pub fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> BOOL;
+	pub fn GetClientRect(hwnd: HWND, r: *mut RECT) -> BOOL;
+	pub fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> isize;
+	pub fn SetCursor(cursor: isize) -> isize;
+	pub fn SetFocus(hwnd: HWND) -> HWND;
+	pub fn GetConsoleWindow() -> HWND;
+	pub fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+	pub fn MessageBoxW(hwnd: HWND, text: LPCWSTR, caption: LPCWSTR, flags: u32) -> i32;
+	pub fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
+	pub fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> BOOL;
+	pub fn GetDC(hwnd: HWND) -> HDC;
+	pub fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+	pub fn GetSystemMetrics(index: i32) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+	pub fn CreateCompatibleDC(hdc: HDC) -> HDC;
+	pub fn CreateCompatibleBitmap(hdc: HDC, w: i32, h: i32) -> HBITMAP;
+	pub fn DeleteDC(hdc: HDC) -> BOOL;
+	pub fn DeleteObject(obj: HGDIOBJ) -> BOOL;
+	pub fn SelectObject(hdc: HDC, obj: HGDIOBJ) -> HGDIOBJ;
+	pub fn GetStockObject(index: i32) -> HGDIOBJ;
+	pub fn CreateSolidBrush(color: u32) -> HBRUSH;
+	pub fn CreatePen(style: i32, width: i32, color: u32) -> HPEN;
+	pub fn FillRect(hdc: HDC, r: *const RECT, brush: HBRUSH) -> i32;
+	pub fn RoundRect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> BOOL;
+	pub fn CreateFontW(
+		height: i32,
+		width: i32,
+		escapement: i32,
+		orientation: i32,
+		weight: i32,
+		italic: u32,
+		underline: u32,
+		strikeout: u32,
+		charset: u32,
+		out_precision: u32,
+		clip_precision: u32,
+		quality: u32,
+		pitch_and_family: u32,
+		face: LPCWSTR,
+	) -> HFONT;
+	pub fn SetTextColor(hdc: HDC, color: u32) -> u32;
+	pub fn SetBkMode(hdc: HDC, mode: i32) -> i32;
+	pub fn SetBkColor(hdc: HDC, color: u32) -> u32;
+	pub fn DrawTextW(hdc: HDC, text: LPCWSTR, len: i32, r: *mut RECT, flags: u32) -> i32;
+	pub fn GetTextExtentPoint32W(hdc: HDC, text: LPCWSTR, len: i32, size: *mut SIZE) -> BOOL;
+	pub fn DrawIconEx(
+		hdc: HDC,
+		x: i32,
+		y: i32,
+		icon: HICON,
+		cx: i32,
+		cy: i32,
+		step: u32,
+		brush: HBRUSH,
+		flags: u32,
+	) -> BOOL;
+	pub fn BitBlt(
+		dst: HDC,
+		x: i32,
+		y: i32,
+		w: i32,
+		h: i32,
+		src: HDC,
+		sx: i32,
+		sy: i32,
+		rop: u32,
+	) -> BOOL;
+	pub fn StretchBlt(
+		dst: HDC,
+		x: i32,
+		y: i32,
+		w: i32,
+		h: i32,
+		src: HDC,
+		sx: i32,
+		sy: i32,
+		sw: i32,
+		sh: i32,
+		rop: u32,
+	) -> BOOL;
+	pub fn SetStretchBltMode(hdc: HDC, mode: i32) -> i32;
+	pub fn SetBrushOrgEx(hdc: HDC, x: i32, y: i32, prev: *mut POINT) -> BOOL;
+	pub fn GetPixel(hdc: HDC, x: i32, y: i32) -> u32;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+	pub fn DwmFlush() -> HRESULT;
+	pub fn DwmGetWindowAttribute(hwnd: HWND, attr: u32, value: *mut c_void, size: u32) -> HRESULT;
+	pub fn DwmRegisterThumbnail(dest: HWND, src: HWND, out: *mut HTHUMBNAIL) -> HRESULT;
+	pub fn DwmUpdateThumbnailProperties(
+		thumb: HTHUMBNAIL,
+		props: *const DWM_THUMBNAIL_PROPERTIES,
+	) -> HRESULT;
+	pub fn DwmUnregisterThumbnail(thumb: HTHUMBNAIL) -> HRESULT;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+	pub fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> HRESULT;
+	pub fn CoUninitialize();
+	pub fn CoCreateInstance(
+		clsid: *const GUID,
+		outer: *mut c_void,
+		clsctx: u32,
+		iid: *const GUID,
+		out: *mut *mut c_void,
+	) -> HRESULT;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+	pub fn RegOpenKeyExW(key: HKEY, sub: LPCWSTR, options: u32, sam: u32, out: *mut HKEY) -> i32;
+	pub fn RegQueryValueExW(
+		key: HKEY,
+		name: LPCWSTR,
+		reserved: *mut u32,
+		ty: *mut u32,
+		data: *mut u8,
+		size: *mut u32,
+	) -> i32;
+	pub fn RegCloseKey(key: HKEY) -> i32;
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers															 */
+/* ------------------------------------------------------------------ */
+
+impl RECT {
+	pub fn from_ltrb(l: f64, t: f64, r: f64, b: f64) -> RECT {
+		let (l, t, r, b) = (
+			l.round() as i32,
+			t.round() as i32,
+			r.round() as i32,
+			b.round() as i32,
+		);
+		RECT {
+			left: l,
+			top: t,
+			right: r.max(l),
+			bottom: b.max(t),
+		}
+	}
+
+	pub fn width(&self) -> i32 {
+		self.right - self.left
+	}
+
+	pub fn height(&self) -> i32 {
+		self.bottom - self.top
+	}
+}
+
+#[inline]
+pub fn make_int_resource(id: usize) -> *const u16 {
+	id as *const u16
+}
