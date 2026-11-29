@@ -7,6 +7,8 @@
 //! every frame.
 
 use core::ffi::c_void;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::draw::THEME;
 use crate::ffi::*;
@@ -341,6 +343,70 @@ impl Wallpaper {
 			}
 		}
 	}
+}
+
+/// Prepared wallpapers keyed by path, file stamp and target size. The resident
+/// shell opens the overlay over and over, and decoding a 4K wallpaper takes a
+/// couple of hundred milliseconds; keeping the memory bitmaps around makes the
+/// hot corner feel instant.
+struct CachedWallpaper {
+	path: String,
+	stamp: (u64, u64),
+	width: i32,
+	height: i32,
+	image: Rc<Wallpaper>,
+}
+
+const MAX_CACHED: usize = 4;
+
+thread_local! {
+	static CACHE: RefCell<Vec<CachedWallpaper>> = const { RefCell::new(Vec::new()) };
+}
+
+fn file_stamp(path: &str) -> (u64, u64) {
+	let Ok(meta) = std::fs::metadata(path) else {
+		return (0, 0);
+	};
+	let modified = (
+		meta
+		. modified()
+		. ok()
+		. and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+		. map(|d| d.as_millis() as u64)
+		. unwrap_or(0)
+	);
+	(modified, meta.len())
+}
+
+/// Load a cover-cropped, pre-dimmed wallpaper, reusing the prepared bitmap when
+/// the same file and monitor size are requested again.
+pub fn cached(path: &str, width: i32, height: i32) -> Option<Rc<Wallpaper>> {
+	let stamp = file_stamp(path);
+	let hit = CACHE.with(|cache| {
+		cache
+		. borrow()
+		. iter()
+		. find(|e| e.path == path && e.stamp == stamp && e.width == width && e.height == height)
+		. map(|e| e.image.clone())
+	});
+	if hit.is_some() {
+		return hit;
+	}
+	let image = Rc::new(Wallpaper::load(path, width, height)?);
+	CACHE.with(|cache| {
+		let mut cache = cache.borrow_mut();
+		if cache.len() >= MAX_CACHED {
+			cache.remove(0);
+		}
+		cache.push(CachedWallpaper {
+			path: path.to_string(),
+			stamp,
+			width,
+			height,
+			image: image.clone(),
+		});
+	});
+	Some(image)
 }
 
 impl Drop for Wallpaper {

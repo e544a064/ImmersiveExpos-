@@ -1,5 +1,6 @@
 //! The full-screen overlay: state machine, animation, painting and input.
 
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ use crate::util::{ease_in_out, wide, Rect};
 /// Distinct wallpaper images kept in memory at once.
 const MAX_WALLPAPERS: usize = 8;
 
+#[derive(Clone)]
 pub struct Settings {
 	pub duration_ms: f64,
 	pub hold_ms: f64,
@@ -252,7 +254,7 @@ pub struct App {
 	quit: bool,
 	duration_ms: f64,
 	gap: f64,
-	wallpapers: Vec<Wallpaper>,
+	wallpapers: Vec<Rc<Wallpaper>>,
 	wallpaper_for: Vec<Option<usize>>,
 	backbuffer: Option<BackBuffer>,
 	logged_first_paint: bool,
@@ -298,7 +300,9 @@ pub fn run(settings: Settings) -> Result<(), String> {
 		lpszClassName: class_name.as_ptr(),
 		..Default::default()
 	};
-	if unsafe { RegisterClassExW(&wc) } == 0 {
+	if unsafe { RegisterClassExW(&wc) } == 0
+		&& unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS
+	{
 		return Err("RegisterClassExW failed".into());
 	}
 
@@ -766,7 +770,7 @@ impl App {
 			if self.wallpapers.len() >= MAX_WALLPAPERS {
 				continue;
 			}
-			if let Some(wallpaper) = Wallpaper::load(&path, max_w, max_h) {
+			if let Some(wallpaper) = crate::wallpaper::cached(&path, max_w, max_h) {
 				self.wallpaper_for[i] = Some(self.wallpapers.len());
 				self.wallpapers.push(wallpaper);
 			} else {
@@ -1432,10 +1436,11 @@ impl App {
 			None
 		};
 
-		if hover_thumb != self.hover_thumb
+		if (
+			hover_thumb != self.hover_thumb
 			|| hover_mini != self.hover_mini
 			|| hover_card != self.hover_card
-		{
+		) {
 			self.hover_thumb = hover_thumb;
 			self.hover_mini = hover_mini;
 			self.hover_card = hover_card;

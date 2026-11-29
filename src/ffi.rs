@@ -153,6 +153,101 @@ impl Default for WNDCLASSEXW {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct CURSORINFO {
+	pub cbSize: u32,
+	pub flags: u32,
+	pub hCursor: isize,
+	pub ptScreenPos: POINT,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct BITMAPINFOHEADER {
+	pub biSize: u32,
+	pub biWidth: i32,
+	pub biHeight: i32,
+	pub biPlanes: u16,
+	pub biBitCount: u16,
+	pub biCompression: u32,
+	pub biSizeImage: u32,
+	pub biXPelsPerMeter: i32,
+	pub biYPelsPerMeter: i32,
+	pub biClrUsed: u32,
+	pub biClrImportant: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct RGBQUAD {
+	pub rgbBlue: u8,
+	pub rgbGreen: u8,
+	pub rgbRed: u8,
+	pub rgbReserved: u8,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct BITMAPINFO {
+	pub bmiHeader: BITMAPINFOHEADER,
+	pub bmiColors: [RGBQUAD; 1],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default, Debug)]
+pub struct ICONINFO {
+	pub fIcon: BOOL,
+	pub xHotspot: u32,
+	pub yHotspot: u32,
+	pub hbmMask: HBITMAP,
+	pub hbmColor: HBITMAP,
+}
+
+/// Shell notification area icon. `uVersion` shares storage with the legacy
+/// timeout field; the GUID tail is present for layout compatibility.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct NOTIFYICONDATAW {
+	pub cbSize: u32,
+	pub hWnd: HWND,
+	pub uID: u32,
+	pub uFlags: u32,
+	pub uCallbackMessage: u32,
+	pub hIcon: HICON,
+	pub szTip: [u16; 128],
+	pub dwState: u32,
+	pub dwStateMask: u32,
+	pub szInfo: [u16; 256],
+	pub uVersion: u32,
+	pub szInfoTitle: [u16; 64],
+	pub dwInfoFlags: u32,
+	pub guidItem: GUID,
+	pub hBalloonIcon: HICON,
+}
+
+impl Default for NOTIFYICONDATAW {
+	fn default() -> Self {
+		NOTIFYICONDATAW {
+			cbSize: core::mem::size_of::<NOTIFYICONDATAW>() as u32,
+			hWnd: 0,
+			uID: 0,
+			uFlags: 0,
+			uCallbackMessage: 0,
+			hIcon: 0,
+			szTip: [0; 128],
+			dwState: 0,
+			dwStateMask: 0,
+			szInfo: [0; 256],
+			uVersion: 0,
+			szInfoTitle: [0; 64],
+			dwInfoFlags: 0,
+			guidItem: GUID::ZERO,
+			hBalloonIcon: 0,
+		}
+	}
+}
+
+#[repr(C)]
 #[derive(Copy, Clone, Default)]
 pub struct DWM_THUMBNAIL_PROPERTIES {
 	pub dwFlags: u32,
@@ -366,12 +461,20 @@ pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
 
 pub const WM_NCCREATE: u32 = 0x0081;
 pub const WM_NCDESTROY: u32 = 0x0082;
+pub const WM_NULL: u32 = 0x0000;
 pub const WM_DESTROY: u32 = 0x0002;
 pub const WM_CLOSE: u32 = 0x0010;
 pub const WM_QUIT: u32 = 0x0012;
 pub const WM_PAINT: u32 = 0x000F;
 pub const WM_ERASEBKGND: u32 = 0x0014;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_COMMAND: u32 = 0x0111;
+pub const WM_TIMER: u32 = 0x0113;
+pub const WM_DISPLAYCHANGE: u32 = 0x007E;
+pub const WM_CONTEXTMENU: u32 = 0x007B;
+pub const WM_APP: u32 = 0x8000;
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
+pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_LBUTTONDOWN: u32 = 0x0201;
 pub const WM_LBUTTONUP: u32 = 0x0202;
 pub const WM_RBUTTONDOWN: u32 = 0x0204;
@@ -453,6 +556,33 @@ pub const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 
 pub const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
+pub const MDT_EFFECTIVE_DPI: i32 = 0;
+
+pub const CURSOR_SHOWING: u32 = 0x0001;
+pub const VK_LBUTTON: i32 = 0x01;
+pub const VK_RBUTTON: i32 = 0x02;
+pub const VK_MBUTTON: i32 = 0x04;
+pub const VK_XBUTTON1: i32 = 0x05;
+pub const VK_XBUTTON2: i32 = 0x06;
+
+pub const NIM_ADD: u32 = 0;
+pub const NIM_MODIFY: u32 = 1;
+pub const NIM_DELETE: u32 = 2;
+pub const NIF_MESSAGE: u32 = 0x0000_0001;
+pub const NIF_ICON: u32 = 0x0000_0002;
+pub const NIF_TIP: u32 = 0x0000_0004;
+pub const NIF_INFO: u32 = 0x0000_0010;
+pub const NIIF_INFO: u32 = 0x0000_0001;
+
+pub const MF_STRING: u32 = 0x0000_0000;
+pub const MF_CHECKED: u32 = 0x0000_0008;
+pub const MF_SEPARATOR: u32 = 0x0000_0800;
+pub const TPM_RIGHTBUTTON: u32 = 0x0000_0002;
+pub const TPM_NONOTIFY: u32 = 0x0000_0080;
+pub const TPM_RETURNCMD: u32 = 0x0000_0100;
+
+pub const DIB_RGB_COLORS: u32 = 0;
+pub const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 pub const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
 
 pub const ERROR_SUCCESS: i32 = 0;
@@ -473,6 +603,7 @@ extern "system" {
 	pub fn GetCurrentProcessId() -> u32;
 	pub fn GetCurrentThreadId() -> u32;
 	pub fn GetTickCount64() -> u64;
+	pub fn GetLastError() -> u32;
 }
 
 #[link(name = "user32")]
@@ -480,6 +611,34 @@ extern "system" {
 	pub fn SetProcessDpiAwarenessContext(ctx: isize) -> BOOL;
 	pub fn GetDpiForWindow(hwnd: HWND) -> u32;
 	pub fn GetCursorPos(pt: *mut POINT) -> BOOL;
+	pub fn GetCursorInfo(info: *mut CURSORINFO) -> BOOL;
+	pub fn GetAsyncKeyState(vk: i32) -> i16;
+	pub fn SetTimer(hwnd: HWND, id: usize, millis: u32, proc: usize) -> usize;
+	pub fn KillTimer(hwnd: HWND, id: usize) -> BOOL;
+	pub fn FindWindowW(class: LPCWSTR, window: LPCWSTR) -> HWND;
+	pub fn PostMessageW(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> BOOL;
+	pub fn RegisterWindowMessageW(name: LPCWSTR) -> u32;
+	pub fn CreatePopupMenu() -> HMENU;
+	pub fn AppendMenuW(menu: HMENU, flags: u32, id: usize, text: LPCWSTR) -> BOOL;
+	pub fn TrackPopupMenu(
+		menu: HMENU,
+		flags: u32,
+		x: i32,
+		y: i32,
+		reserved: i32,
+		hwnd: HWND,
+		rect: *const RECT,
+	) -> BOOL;
+	pub fn DestroyMenu(menu: HMENU) -> BOOL;
+	pub fn CreateIconIndirect(info: *const ICONINFO) -> HICON;
+	pub fn DestroyIcon(icon: HICON) -> BOOL;
+	pub fn CreateBitmap(
+		width: i32,
+		height: i32,
+		planes: u32,
+		bits_per_pixel: u32,
+		bits: *const c_void,
+	) -> HBITMAP;
 	pub fn MonitorFromPoint(pt: POINT, flags: u32) -> HMONITOR;
 	pub fn GetMonitorInfoW(mon: HMONITOR, mi: *mut MONITORINFO) -> BOOL;
 	pub fn EnumWindows(cb: WNDENUMPROC, lparam: LPARAM) -> BOOL;
@@ -573,6 +732,14 @@ extern "system" {
 	pub fn DeleteObject(obj: HGDIOBJ) -> BOOL;
 	pub fn SelectObject(hdc: HDC, obj: HGDIOBJ) -> HGDIOBJ;
 	pub fn GetStockObject(index: i32) -> HGDIOBJ;
+	pub fn CreateDIBSection(
+		hdc: HDC,
+		bmi: *const BITMAPINFO,
+		usage: u32,
+		bits: *mut *mut c_void,
+		section: isize,
+		offset: u32,
+	) -> HBITMAP;
 	pub fn CreateSolidBrush(color: u32) -> HBRUSH;
 	pub fn CreatePen(style: i32, width: i32, color: u32) -> HPEN;
 	pub fn FillRect(hdc: HDC, r: *const RECT, brush: HBRUSH) -> i32;
@@ -660,6 +827,21 @@ extern "system" {
 		clsctx: u32,
 		iid: *const GUID,
 		out: *mut *mut c_void,
+	) -> HRESULT;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+	pub fn Shell_NotifyIconW(message: u32, data: *const NOTIFYICONDATAW) -> BOOL;
+}
+
+#[link(name = "shcore")]
+extern "system" {
+	pub fn GetDpiForMonitor(
+		mon: HMONITOR,
+		dpi_type: i32,
+		dpi_x: *mut u32,
+		dpi_y: *mut u32,
 	) -> HRESULT;
 }
 

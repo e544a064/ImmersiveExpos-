@@ -4,9 +4,11 @@
 mod desktops;
 mod draw;
 mod ffi;
+mod hotcorner;
 mod layout;
 mod thumbs;
 mod topwin;
+mod tray;
 mod ui;
 mod util;
 mod wallpaper;
@@ -35,6 +37,8 @@ impl Drop for Com {
 fn main() {
 	let args: Vec<String> = std::env::args().skip(1).collect();
 	let mut settings = ui::Settings::default();
+	let mut corner = tray::CornerOptions::default();
+	let mut once = false;
 	let mut list = false;
 	let mut i = 0;
 	while i < args.len() {
@@ -50,6 +54,28 @@ fn main() {
 		};
 		match arg {
 			"--list" | "-l" => list = true,
+			"--once" => once = true,
+			"--hotcorner-delay" => {
+				if let Some(v) = take(arg) {
+					if let Ok(n) = v.parse::<u32>() {
+						corner.delay_ms = n.clamp(50, 10_000);
+					}
+				}
+			}
+			"--hotcorner-cooldown" => {
+				if let Some(v) = take(arg) {
+					if let Ok(n) = v.parse::<u32>() {
+						corner.cooldown_ms = n.min(60_000);
+					}
+				}
+			}
+			"--hotcorner-size" => {
+				if let Some(v) = take(arg) {
+					if let Ok(n) = v.parse::<i32>() {
+						corner.size_px = n.clamp(1, 32);
+					}
+				}
+			}
 			"--desktop" | "-d" => {
 				if let Some(v) = take(arg) {
 					if let Ok(n) = v.parse::<usize>() {
@@ -110,7 +136,12 @@ fn main() {
 		return;
 	}
 
-	if let Err(err) = ui::run(settings) {
+	let result = if once {
+		ui::run(settings)
+	} else {
+		tray::run(settings, corner)
+	};
+	if let Err(err) = result {
 		show_error(&err);
 		std::process::exit(1);
 	}
@@ -120,15 +151,21 @@ fn main() {
 fn print_help() {
 	println!(
 		"taskview2 {}\n\
-		 A spatial task switcher.\n\n\
+		 A spatial task switcher with a hot corner and a tray icon.\n\n\
 		 USAGE:\n	taskview2 [OPTIONS]\n\n\
+		 By default the program stays in the notification area and opens the\n\
+		 overlay when the pointer rests in the top-left corner of a screen.\n\n\
 		 OPTIONS:\n\
 		 \x20   -l, --list			print desktops and windows, then exit\n\
 		 \x20   -d, --desktop <N>	 open showing desktop N (1 based)\n\
+		 \x20	   --once			 open the overlay now, then exit\n\
 		 \x20	   --duration <ms>   animation duration (default 420)\n\
 		 \x20	   --hold <ms>	   pause before the intro animation (default 80)\n\
 		 \x20	   --gap <px>		space between thumbnails (default 24)\n\
 		 \x20	   --strip <px>	  width of the desktop strip (default 300)\n\
+		 \x20	   --hotcorner-delay <ms>	 dwell before opening (default 400)\n\
+		 \x20	   --hotcorner-cooldown <ms> minimum time between openings (default 1200)\n\
+		 \x20	   --hotcorner-size <px>	 corner size at 96 DPI (default 4)\n\
 		 \x20   -h, --help			show this help\n",
 		env!("CARGO_PKG_VERSION")
 	);

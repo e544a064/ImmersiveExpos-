@@ -7,8 +7,9 @@ A spatial, Task View–like window switcher for Windows, written in pure Rust wi
 
 ## What it does
 
-Opening `taskview2` puts a full-screen overlay over the monitor the cursor is on
-and shows every top-level window as a **live DWM thumbnail**:
+The program lives in the notification area and opens a full-screen overlay over
+the monitor the pointer is on - from the **top-left hot corner** or from its
+tray menu. The overlay shows every top-level window as a **live DWM thumbnail**:
 
 * Thumbnails start **exactly where their windows are**, at their real size and
   with the same stacking order.
@@ -45,6 +46,34 @@ and shows every top-level window as a **live DWM thumbnail**:
 * **Esc**, **right-click** or clicking the background plays the reverse
   animation and closes the overlay without changing focus.
 
+## Hot corner and tray
+
+With no arguments `taskview2` starts as a small resident utility: a
+notification-area icon plus a hot corner in the top-left of whichever monitor
+the pointer is on. (It shows up as **ImmersiveExpos?** in the tray.)
+
+* Resting the pointer in the corner for **400 ms** opens the overlay there; a
+  quick pass through does nothing. The corner is 4 px at 96 DPI, scaled by that
+  monitor's DPI, and works on any monitor - including ones left of or above the
+  primary display.
+* Nothing happens while the pointer is **hidden or suppressed** (fullscreen
+  video, games) or while a mouse button is held (dragging a window).
+* After an opening the pointer must **leave the corner** before it can open
+  again, and there is a 1200 ms cooldown. If the program starts with the pointer
+  already in the corner, it waits for it to leave first.
+* **Double-click** the tray icon to open the overlay. **Right-click** for
+  *Open ImmersiveExpos?*, *Pause hot corner detection* (checkable) and *Exit*.
+  While paused the icon turns grey and the tooltip says so; the pause is not
+  kept across restarts, and resuming while the pointer is in the corner requires
+  leaving it first.
+* Only one copy runs: starting the executable again asks the running instance to
+  open the overlay, then exits, so no second tray icon ever appears.
+* The icon is drawn at runtime, and is re-added automatically if Explorer
+  restarts.
+
+`--once` skips the tray and the hot corner and opens the overlay immediately,
+which is handy if you prefer to bind it to a keyboard shortcut.
+
 ## Build
 
 Requires Rust 1.82+ on Windows and either the MSVC toolchain (Visual Studio
@@ -57,7 +86,7 @@ cargo build --release
 .\build.ps1
 ```
 
-The result is one self-contained executable (~490 KB). `.cargo/config.toml`
+The result is one self-contained executable (~510 KB). `.cargo/config.toml`
 enables the static CRT, so the exe needs no redistributable and no DLLs of its
 own; it only imports DLLs that ship with Windows.
 
@@ -69,13 +98,17 @@ taskview2 --list      # desktops, windows and why other windows were ignored
 
 ```
 OPTIONS
-  -l, --list            print desktops and windows, then exit
-  -d, --desktop <N>     open showing desktop N (1 based)
-      --duration <ms>   animation duration (default 420)
-      --hold <ms>       pause before the intro animation (default 80)
-      --gap <px>        space between thumbnails (default 24)
-      --strip <px>      width of the desktop strip (default 300)
-  -h, --help            show help
+  -l, --list                  print desktops and windows, then exit
+  -d, --desktop <N>           open showing desktop N (1 based)
+      --once                  open the overlay now, then exit (no tray)
+      --duration <ms>         animation duration (default 420)
+      --hold <ms>             pause before the intro animation (default 80)
+      --gap <px>              space between thumbnails (default 24)
+      --strip <px>            width of the desktop strip (default 300)
+      --hotcorner-delay <ms>     dwell before opening (default 400)
+      --hotcorner-cooldown <ms>  minimum time between openings (default 1200)
+      --hotcorner-size <px>      corner size at 96 DPI (default 4)
+  -h, --help                  show help
 ```
 
 Set the `TASKVIEW_DEBUG` environment variable to a file path to log the computed
@@ -194,6 +227,9 @@ quarter-size copy, and the growing dive card uses the fast stretch mode.
 * Instant desktop switching relies on an internal shell COM interface. It is
   version-gated and validated, with a keyboard-shortcut fallback, but a future
   Windows update could still break it (the app then uses the fallback).
+* The tray icon needs the standard Windows Explorer shell. The hot corner polls
+  the pointer every 16 ms: idle CPU is negligible, but it does wake the CPU
+  often, which matters on battery.
 * Wallpapers are drawn with "fill" (cover) semantics; tiled, centred or
   spanning layouts and animated wallpapers are approximated. A desktop without
   its own wallpaper entry falls back to the current user wallpaper.
@@ -210,6 +246,8 @@ quarter-size copy, and the growing dive card uses the fast stretch mode.
 | `src/layout.rs` | the layout solver (pure, unit-tested) |
 | `src/desktops.rs` | virtual desktops: registry list, membership, switching |
 | `src/topwin.rs` | top-level window enumeration and filtering |
+| `src/tray.rs` | resident shell: tray icon, menu, hot corner polling |
+| `src/hotcorner.rs` | the hot corner dwell/cooldown state machine (unit-tested) |
 | `src/thumbs.rs` | DWM thumbnails and the capture fallback |
 | `src/draw.rs` | GDI canvas, colours, fonts |
 | `src/wallpaper.rs` | GDI+ wallpaper loading, pre-cropping and blitting |
