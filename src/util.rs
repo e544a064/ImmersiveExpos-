@@ -180,18 +180,6 @@ impl Rect {
 		(l, t, r.max(l), b.max(t))
 	}
 }
-
-/// Linear blend of two COLORREFs, `a` = amount of `fg` (0..1).
-pub fn blend(fg: u32, bg: u32, a: f64) -> u32 {
-	let a = a.clamp(0.0, 1.0);
-	let ch = |shift: u32| {
-		let f = ((fg >> shift) & 0xff) as f64;
-		let b = ((bg >> shift) & 0xff) as f64;
-		(f + (b - f) * (1.0 - a)).round().clamp(0.0, 255.0) as u32
-	};
-	ch(0) | (ch(8) << 8) | (ch(16) << 16)
-}
-
 /// Cubic ease-in-out on [0, 1].
 pub fn ease_in_out(t: f64) -> f64 {
 	let t = t.clamp(0.0, 1.0);

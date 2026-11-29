@@ -190,11 +190,14 @@ everything flies back.
 Clicking a window inside a *miniature* of another desktop uses a dedicated
 "dive" transition: the card grows from its place in the strip to the full
 screen while every window thumbnail inside it moves to that window's real
-rectangle, both driven by the same cubic ease-in/ease-out. The screen it grows
-over is a still of the wallpaper and the strip taken at the moment of the
-click, so the zoom starts from the desktop instead of a black screen. The
-instant desktop switch at the end reveals the real windows exactly where the
-thumbnails landed.
+rectangle, both driven by the same cubic ease-in/ease-out. The card itself is
+the target desktop's wallpaper painted into a helper window and shown as a DWM
+thumbnail, so it stacks above the live previews; the desktop underneath stays
+exactly as it was - wallpaper, strip and every window thumbnail - for the whole
+zoom, instead of going black. Each window of the miniature gets its own
+thumbnail copy, so the strip keeps its previews while the copies fly out. The
+instant desktop switch at the end reveals the real windows exactly where they
+landed.
 
 Wallpapers are decoded once per desktop with GDI+ and laid out the way Windows
 lays out the desktop wallpaper (`HKCU\Control Panel\Desktop\WallpaperStyle`:
@@ -203,7 +206,7 @@ horizontally but anchors it one third of the overflow from the top, so a plain
 centred crop makes the wallpaper jump when the overlay opens. The result is
 pre-dimmed against the overlay background, so drawing one is a plain `BitBlt`
 instead of a full-screen `AlphaBlend`. The miniatures use a pre-scaled
-quarter-size copy, and the growing dive card uses the fast stretch mode.
+quarter-size copy, and the dive card's still uses the fast stretch mode.
 
 ## Virtual desktops
 

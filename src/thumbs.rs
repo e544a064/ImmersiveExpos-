@@ -34,6 +34,19 @@ pub fn apply(handle: HTHUMBNAIL, rect: Rect, opacity: u8) {
 	}
 }
 
+/// Hide a thumbnail without unregistering it (keeps its registration order,
+/// which decides the stacking inside the destination window).
+pub fn hide(handle: HTHUMBNAIL) {
+	let props = DWM_THUMBNAIL_PROPERTIES {
+		dwFlags: DWM_TNP_VISIBLE,
+		fVisible: 0,
+		..Default::default()
+	};
+	unsafe {
+		DwmUpdateThumbnailProperties(handle, &props);
+	}
+}
+
 pub fn unregister(handle: HTHUMBNAIL) {
 	unsafe {
 		DwmUnregisterThumbnail(handle);
@@ -105,89 +118,6 @@ impl Capture {
 			}
 
 			Some(Capture { dc, bmp, w, h })
-		}
-	}
-
-	/// An empty snapshot the caller can paint into.
-	pub fn blank(w: i32, h: i32) -> Option<Capture> {
-		unsafe {
-			let screen = GetDC(0);
-			if screen == 0 {
-				return None;
-			}
-			let dc = CreateCompatibleDC(screen);
-			let bmp = CreateCompatibleBitmap(screen, w.max(1), h.max(1));
-			ReleaseDC(0, screen);
-			if dc == 0 || bmp == 0 {
-				if bmp != 0 {
-					DeleteObject(bmp);
-				}
-				if dc != 0 {
-					DeleteDC(dc);
-				}
-				return None;
-			}
-			SelectObject(dc, bmp);
-			Some(Capture { dc, bmp, w: w.max(1), h: h.max(1) })
-		}
-	}
-
-	pub fn dc(&self) -> HDC {
-		self.dc
-	}
-
-	/// Copy what is currently on screen for `rect` into a bitmap. Used as a
-	/// frozen backdrop for the "dive" transition, so it starts from exactly the
-	/// picture the user is looking at.
-	pub fn grab_screen(rect: Rect) -> Option<Capture> {
-		unsafe {
-			let w = rect.w().round().max(1.0) as i32;
-			let h = rect.h().round().max(1.0) as i32;
-			let screen = GetDC(0);
-			if screen == 0 {
-				return None;
-			}
-			let dc = CreateCompatibleDC(screen);
-			let bmp = CreateCompatibleBitmap(screen, w, h);
-			if dc == 0 || bmp == 0 {
-				if bmp != 0 {
-					DeleteObject(bmp);
-				}
-				if dc != 0 {
-					DeleteDC(dc);
-				}
-				ReleaseDC(0, screen);
-				return None;
-			}
-			let old = SelectObject(dc, bmp);
-			// CAPTUREBLT is what makes layered windows (and the compositor's
-			// overlays) show up in the copy.
-			let ok = BitBlt(
-				dc,
-				0,
-				0,
-				w,
-				h,
-				screen,
-				rect.left.round() as i32,
-				rect.top.round() as i32,
-				SRCCOPY | 0x4000_0000,
-			) != 0;
-			SelectObject(dc, old);
-			ReleaseDC(0, screen);
-			if !ok {
-				DeleteObject(bmp);
-				DeleteDC(dc);
-				return None;
-			}
-			Some(Capture { dc, bmp, w, h })
-		}
-	}
-
-	/// Draw the snapshot at its native size with a plain copy.
-	pub fn draw_at(&self, hdc: HDC, x: i32, y: i32) {
-		unsafe {
-			BitBlt(hdc, x, y, self.w, self.h, self.dc, 0, 0, SRCCOPY);
 		}
 	}
 
