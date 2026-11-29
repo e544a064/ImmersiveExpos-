@@ -15,9 +15,10 @@ tray menu. The overlay shows every top-level window as a **live DWM thumbnail**:
   with the same stacking order.
 * Every preview uses the desktop's **wallpaper** — the main view and each
   left-hand miniature. Per-desktop wallpapers are used where Windows stores
-  one, otherwise the current wallpaper. Each one is cover-cropped and dimmed
-  once at load, so it is present in the very first frame and costs a single
-  blit per frame while the overlay is open.
+  one, otherwise the current wallpaper. Each one is laid out exactly like the
+  real desktop (Windows' own fit setting, including its fill crop), then dimmed
+  once at load, so it is present in the very first frame, sits where the real
+  wallpaper sits, and costs a single blit per frame while the overlay is open.
 * They then animate (ease-in/ease-out) into a packed layout that satisfies, in
   priority order:
   1. every thumbnail is fully visible and nothing overlaps;
@@ -192,9 +193,13 @@ screen while every window thumbnail inside it moves to that window's real
 rectangle, both driven by the same cubic ease-in/ease-out. The instant desktop
 switch at the end reveals the real windows exactly where the thumbnails landed.
 
-Wallpapers are decoded once per desktop with GDI+, cover-cropped to the monitor
-and pre-dimmed against the overlay background, so drawing one is a plain
-`BitBlt` instead of a full-screen `AlphaBlend`. The miniatures use a pre-scaled
+Wallpapers are decoded once per desktop with GDI+ and laid out the way Windows
+lays out the desktop wallpaper (`HKCU\Control Panel\Desktop\WallpaperStyle`:
+fill, fit, stretch, centre or tile). The fill crop matters: Windows centres it
+horizontally but anchors it one third of the overflow from the top, so a plain
+centred crop makes the wallpaper jump when the overlay opens. The result is
+pre-dimmed against the overlay background, so drawing one is a plain `BitBlt`
+instead of a full-screen `AlphaBlend`. The miniatures use a pre-scaled
 quarter-size copy, and the growing dive card uses the fast stretch mode.
 
 ## Virtual desktops
@@ -249,9 +254,10 @@ quarter-size copy, and the growing dive card uses the fast stretch mode.
 * The tray icon needs the standard Windows Explorer shell. The hot corner polls
   the pointer every 16 ms: idle CPU is negligible, but it does wake the CPU
   often, which matters on battery.
-* Wallpapers are drawn with "fill" (cover) semantics; tiled, centred or
-  spanning layouts and animated wallpapers are approximated. A desktop without
-  its own wallpaper entry falls back to the current user wallpaper.
+* Wallpaper layout follows Windows' `WallpaperStyle` (fill, fit, stretch,
+  centre, tile); span is treated as fill on a single monitor, and animated
+  (slideshow) wallpapers are shown as a still. A desktop without its own
+  wallpaper entry falls back to the current user wallpaper.
 * There is no desktop-creation UI or drag-and-drop; this is a switcher, not a
   replacement for the shell's Task View.
 

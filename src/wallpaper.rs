@@ -17,6 +17,106 @@ use crate::util::{wide, Rect};
 /// Brightness of the wallpaper while the overlay is open. Baked in at load.
 const DIMMED: f32 = 0.8;
 
+/// How Windows fits the picture to the desktop (`WallpaperStyle`).
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum Fit {
+	/// Style 10: scale to cover, centred horizontally and one third down.
+	Fill,
+	/// Style 22: like fill on a single monitor.
+	Span,
+	/// Style 6: scale to fit, letterboxed.
+	Contain,
+	/// Style 2: stretched to the screen, aspect ignored.
+	Stretch,
+	/// Style 0: native size, centred.
+	Center,
+	/// Style 0 with `TileWallpaper` = 1.
+	Tile,
+}
+
+fn desktop_int(name: &str) -> Option<u32> {
+	unsafe {
+		let sub = wide("Control Panel\\Desktop");
+		let mut key: HKEY = 0;
+		if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut key) != ERROR_SUCCESS {
+			return None;
+		}
+		let nm = wide(name);
+		let mut ty: u32 = 0;
+		let mut size: u32 = 0;
+		let mut rc = RegQueryValueExW(
+			key,
+			nm.as_ptr(),
+			core::ptr::null_mut(),
+			&mut ty,
+			core::ptr::null_mut(),
+			&mut size,
+		);
+		if rc != ERROR_SUCCESS || size == 0 || size > 64 {
+			RegCloseKey(key);
+			return None;
+		}
+		let mut buf = [0u8; 64];
+		rc = RegQueryValueExW(
+			key,
+			nm.as_ptr(),
+			core::ptr::null_mut(),
+			&mut ty,
+			buf.as_mut_ptr(),
+			&mut size,
+		);
+		RegCloseKey(key);
+		if rc != ERROR_SUCCESS {
+			return None;
+		}
+		match ty {
+			4 => Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]])),
+			_ => {
+				let units: Vec<u16> = (
+					buf[..size as usize]
+					. chunks_exact(2)
+					. map(|c| u16::from_le_bytes([c[0], c[1]]))
+					. take_while(|u| *u != 0)
+					.collect()
+				);
+				String::from_utf16_lossy(&units).trim().parse::<u32>().ok()
+			}
+		}
+	}
+}
+
+/// The picture layout Windows is using right now.
+fn desktop_fit() -> Fit {
+	let style = desktop_int("WallpaperStyle").unwrap_or(10);
+	let tiled = desktop_int("TileWallpaper").unwrap_or(0) != 0;
+	match style {
+		0 if tiled => Fit::Tile,
+		0 => Fit::Center,
+		2 => Fit::Stretch,
+		6 => Fit::Contain,
+		22 => Fit::Span,
+		_ => Fit::Fill,
+	}
+}
+
+/// Source rectangle that Windows uses to fill an `width` x `height` screen.
+/// Its fill crops horizontally centred but vertically one third of the way
+/// down (measured against the real desktop), which is why a centred crop made
+/// the wallpaper jump when the overlay opened.
+fn cover_crop(iw: i32, ih: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+	let src_aspect = iw as f64 / ih as f64;
+	let dst_aspect = width as f64 / height as f64;
+	if src_aspect > dst_aspect {
+		let sw = (ih as f64 * dst_aspect).round().max(1.0) as i32;
+		let sx = ((iw - sw) as f64 * 0.5).round() as i32;
+		(sx.max(0), 0, sw.min(iw), ih)
+	} else {
+		let sh = (iw as f64 / dst_aspect).round().max(1.0) as i32;
+		let sy = ((ih - sh) as f64 / 3.0).round() as i32;
+		(0, sy.max(0), iw, sh.min(ih))
+	}
+}
+
 #[repr(C)]
 struct GdiplusStartupInput {
 	gdiplus_version: u32,
@@ -129,9 +229,9 @@ pub struct Wallpaper {
 }
 
 impl Wallpaper {
-	/// Load, cover-crop to the monitor, dim once, and keep the pixels in a
+	/// Load, lay out like the desktop does, dim once, and keep the pixels in a
 	/// memory DC ready for `BitBlt` / `StretchBlt`.
-	pub fn load(path: &str, target_width: i32, target_height: i32) -> Option<Wallpaper> {
+	fn load(path: &str, target_width: i32, target_height: i32, fit: Fit) -> Option<Wallpaper> {
 		unsafe {
 			let file = wide(path);
 			let mut image: *mut c_void = core::ptr::null_mut();
@@ -150,15 +250,6 @@ impl Wallpaper {
 
 			let width = target_width.max(1);
 			let height = target_height.max(1);
-			let src_aspect = iw as f64 / ih as f64;
-			let dst_aspect = width as f64 / height as f64;
-			let (sx, sy, sw, sh) = if src_aspect > dst_aspect {
-				let sw = (ih as f64 * dst_aspect).round().max(1.0) as i32;
-				((iw as i32 - sw) / 2, 0, sw.min(iw as i32), ih as i32)
-			} else {
-				let sh = (iw as f64 / dst_aspect).round().max(1.0) as i32;
-				(0, (ih as i32 - sh) / 2, iw as i32, sh.min(ih as i32))
-			};
 
 			let screen = GetDC(0);
 			if screen == 0 {
@@ -212,22 +303,52 @@ impl Wallpaper {
 						0, // ColorMatrixFlagsDefault
 					);
 				}
-				GdipDrawImageRectRectI(
-					graphics,
-					image,
-					0,
-					0,
-					width,
-					height,
-					sx,
-					sy,
-					sw,
-					sh,
-					2, // UnitPixel
-					attrs,
-					core::ptr::null(),
-					core::ptr::null(),
-				);
+				let draw = |dx: i32, dy: i32, dw: i32, dh: i32, sx: i32, sy: i32, sw: i32, sh: i32| {
+						GdipDrawImageRectRectI(
+							graphics,
+							image,
+							dx,
+							dy,
+							dw,
+							dh,
+							sx,
+							sy,
+							sw,
+							sh,
+							2, // UnitPixel
+							attrs,
+							core::ptr::null(),
+							core::ptr::null(),
+						);
+					};
+				let (iw, ih) = (iw as i32, ih as i32);
+				match fit {
+					Fit::Fill | Fit::Span => {
+						let (sx, sy, sw, sh) = cover_crop(iw, ih, width, height);
+						draw(0, 0, width, height, sx, sy, sw, sh);
+					}
+					Fit::Contain => {
+						let scale = (width as f64 / iw as f64).min(height as f64 / ih as f64);
+						let dw = (iw as f64 * scale).round().max(1.0) as i32;
+						let dh = (ih as f64 * scale).round().max(1.0) as i32;
+						draw((width - dw) / 2, (height - dh) / 2, dw, dh, 0, 0, iw, ih);
+					}
+					Fit::Stretch => draw(0, 0, width, height, 0, 0, iw, ih),
+					Fit::Center => {
+						draw((width - iw) / 2, (height - ih) / 2, iw, ih, 0, 0, iw, ih)
+					}
+					Fit::Tile => {
+						let mut y = 0;
+						while y < height {
+							let mut x = 0;
+							while x < width {
+								draw(x, y, iw, ih, 0, 0, iw, ih);
+								x += iw.max(1);
+							}
+							y += ih.max(1);
+						}
+					}
+				}
 				if !attrs.is_null() {
 					GdipDisposeImageAttributes(attrs);
 				}
@@ -354,6 +475,7 @@ struct CachedWallpaper {
 	stamp: (u64, u64),
 	width: i32,
 	height: i32,
+	fit: Fit,
 	image: Rc<Wallpaper>,
 }
 
@@ -382,17 +504,24 @@ fn file_stamp(path: &str) -> (u64, u64) {
 /// the same file and monitor size are requested again.
 pub fn cached(path: &str, width: i32, height: i32) -> Option<Rc<Wallpaper>> {
 	let stamp = file_stamp(path);
+	let fit = desktop_fit();
 	let hit = CACHE.with(|cache| {
 		cache
 		. borrow()
 		. iter()
-		. find(|e| e.path == path && e.stamp == stamp && e.width == width && e.height == height)
+		. find(|e| {
+			e.path == path
+			&& e.stamp == stamp
+			&& e.width == width
+			&& e.height == height
+			&& e.fit == fit
+		})
 		. map(|e| e.image.clone())
 	});
 	if hit.is_some() {
 		return hit;
 	}
-	let image = Rc::new(Wallpaper::load(path, width, height)?);
+	let image = Rc::new(Wallpaper::load(path, width, height, fit)?);
 	CACHE.with(|cache| {
 		let mut cache = cache.borrow_mut();
 		if cache.len() >= MAX_CACHED {
@@ -403,6 +532,7 @@ pub fn cached(path: &str, width: i32, height: i32) -> Option<Rc<Wallpaper>> {
 			stamp,
 			width,
 			height,
+			fit,
 			image: image.clone(),
 		});
 	});
@@ -423,5 +553,34 @@ impl Drop for Wallpaper {
 				DeleteObject(self.mini_bitmap);
 			}
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn fill_crop_is_one_third_down() {
+		// 3840x2401 wallpaper on a 3440x1440 screen: Windows anchors the
+		// vertical crop one third of the overflow from the top.
+		let (sx, sy, sw, sh) = cover_crop(3840, 2401, 3440, 1440);
+		assert_eq!((sx, sw), (0, 3840));
+		assert_eq!(sh, 1607);
+		assert_eq!(sy, 265);
+	}
+
+	#[test]
+	fn fill_crop_centres_a_wide_picture() {
+		let (sx, sy, sw, sh) = cover_crop(4000, 1000, 3440, 1440);
+		assert_eq!((sy, sh), (0, 1000));
+		assert_eq!(sw, 2389);
+		assert_eq!(sx, 806);
+	}
+
+	#[test]
+	fn fill_crop_of_an_exact_fit_is_the_whole_picture() {
+		let (sx, sy, sw, sh) = cover_crop(3440, 1440, 3440, 1440);
+		assert_eq!((sx, sy, sw, sh), (0, 0, 3440, 1440));
 	}
 }
