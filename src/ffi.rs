@@ -208,6 +208,153 @@ pub const IID_IVirtualDesktopManager: GUID = GUID {
 	d3: 0x454C,
 	d4: [0x8D, 0x04, 0xD8, 0x28, 0x79, 0xFB, 0x3F, 0x1B],
 };
+
+/* ------------------------------------------------------------------ */
+/* Internal virtual desktop switching                                  */
+/*                                                                     */
+/* The public API cannot switch desktops at all. The shell's internal  */
+/* manager can, and unlike `SwitchDesktopWithAnimation` its            */
+/* `SwitchDesktop` method switches instantly. The interface id and the */
+/* vtable layout differ between Windows builds, so the build number is */
+/* used to pick a known layout and every call is validated. If any of  */
+/* this fails the caller falls back to the Win+Ctrl+Arrow hotkeys.     */
+/* ------------------------------------------------------------------ */
+
+pub const CLSID_ImmersiveShell: GUID = GUID {
+	d1: 0xC2F0_3A33,
+	d2: 0x21F5,
+	d3: 0x47FA,
+	d4: [0xB4, 0xBB, 0x15, 0x63, 0x62, 0xA2, 0xF2, 0x39],
+};
+pub const IID_IServiceProvider: GUID = GUID {
+	d1: 0x6D51_40C1,
+	d2: 0x7436,
+	d3: 0x11CE,
+	d4: [0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA],
+};
+pub const CLSID_VirtualDesktopManagerInternal: GUID = GUID {
+	d1: 0xC5E0_CDCA,
+	d2: 0x7B6E,
+	d3: 0x41B2,
+	d4: [0x9F, 0xC4, 0xD9, 0x39, 0x75, 0xCC, 0x46, 0x7B],
+};
+pub const IID_IUnknown: GUID = GUID {
+	d1: 0x0000_0000,
+	d2: 0x0000,
+	d3: 0x0000,
+	d4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+pub const IID_IObjectArray: GUID = GUID {
+	d1: 0x92CA_9DCD,
+	d2: 0x5622,
+	d3: 0x4BBA,
+	d4: [0xA8, 0x05, 0x5E, 0x9F, 0x54, 0x1B, 0xD8, 0xC9],
+};
+
+/// Windows 10 2004 (19041) through Windows 11 21H2.
+pub const IID_VDMGR_19041: GUID = GUID {
+	d1: 0xF315_74D6,
+	d2: 0xB682,
+	d3: 0x4CDC,
+	d4: [0xBD, 0x56, 0x18, 0x27, 0x86, 0x0A, 0xBE, 0xC6],
+};
+/// Windows 11 21H2 (22000).
+pub const IID_VDMGR_22000: GUID = GUID {
+	d1: 0xB2F9_25B9,
+	d2: 0x5A0F,
+	d3: 0x4D2E,
+	d4: [0x9F, 0x4D, 0x2B, 0x15, 0x07, 0x59, 0x3C, 0x10],
+};
+/// Windows 11 22H2/23H2 (22621 .. 26099).
+pub const IID_VDMGR_22621: GUID = GUID {
+	d1: 0xA317_5F2D,
+	d2: 0x239C,
+	d3: 0x4BD2,
+	d4: [0x8A, 0xA0, 0xEE, 0xBA, 0x8B, 0x0B, 0x13, 0x8E],
+};
+/// Windows 11 24H2 and later (26100+).
+pub const IID_VDMGR_26100: GUID = GUID {
+	d1: 0x53F5_CA0B,
+	d2: 0x158F,
+	d3: 0x4124,
+	d4: [0x90, 0x0C, 0x05, 0x71, 0x58, 0x06, 0x0B, 0x27],
+};
+pub const IID_VDESKTOP_WIN10: GUID = GUID {
+	d1: 0xFF72_FFDD,
+	d2: 0xBE7E,
+	d3: 0x43FC,
+	d4: [0x9C, 0x03, 0xAD, 0x81, 0x68, 0x1E, 0x88, 0xE4],
+};
+pub const IID_VDESKTOP_22621: GUID = GUID {
+	d1: 0x3F07_F4BE,
+	d2: 0xB107,
+	d3: 0x441A,
+	d4: [0xAF, 0x0F, 0x39, 0xD8, 0x25, 0x29, 0x07, 0x2C],
+};
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct OSVERSIONINFOW {
+	pub dwOSVersionInfoSize: u32,
+	pub dwMajorVersion: u32,
+	pub dwMinorVersion: u32,
+	pub dwBuildNumber: u32,
+	pub dwPlatformId: u32,
+	pub szCSDVersion: [u16; 128],
+}
+
+impl Default for OSVERSIONINFOW {
+	fn default() -> Self {
+		OSVERSIONINFOW {
+			dwOSVersionInfoSize: core::mem::size_of::<OSVERSIONINFOW>() as u32,
+			dwMajorVersion: 0,
+			dwMinorVersion: 0,
+			dwBuildNumber: 0,
+			dwPlatformId: 0,
+			szCSDVersion: [0; 128],
+		}
+	}
+}
+
+/// Raw COM vtable access. `index` counts from QueryInterface = 0.
+pub unsafe fn com_slot(obj: *mut c_void, index: usize) -> usize {
+	let vtbl = *(obj as *mut *const usize);
+	*vtbl.add(index)
+}
+
+pub unsafe fn com_release(obj: *mut c_void) {
+	if obj.is_null() {
+		return;
+	}
+	let f: unsafe extern "system" fn(*mut c_void) -> u32 = core::mem::transmute(com_slot(obj, 2));
+	f(obj);
+}
+
+pub unsafe fn com_query_interface(
+	obj: *mut c_void,
+	iid: &GUID,
+	out: *mut *mut c_void,
+) -> HRESULT {
+	let f: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT =
+		core::mem::transmute(com_slot(obj, 0));
+	f(obj, iid, out)
+}
+
+pub fn windows_build() -> u32 {
+	unsafe {
+		let mut info = OSVERSIONINFOW::default();
+		if RtlGetVersion(&mut info) == 0 {
+			info.dwBuildNumber
+		} else {
+			0
+		}
+	}
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+	pub fn RtlGetVersion(info: *mut OSVERSIONINFOW) -> i32;
+}
 pub const CLSCTX_ALL: u32 = 0x17;
 pub const COINIT_APARTMENTTHREADED: u32 = 0x2;
 

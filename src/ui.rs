@@ -43,7 +43,7 @@ pub fn geometry(screen: Rect, dpi: f64, strip_w: f64) -> Geometry {
 	Geometry { strip, container }
 }
 
-fn debug_log(msg: &str) {
+pub(crate) fn debug_log(msg: &str) {
 	if let Ok(path) = std::env::var("TASKVIEW_DEBUG") {
 		use std::sync::atomic::{AtomicU64, Ordering};
 		use std::sync::OnceLock;
@@ -553,6 +553,10 @@ impl App {
 			chosen = Some(self.thumbs.len() - 1);
 			self.reorder_thumbnails();
 		}
+		if !self.can_animate_exit(Some(target)) {
+			self.finish_now(Some(target));
+			return;
+		}
 		self.start_exit(chosen, Some(target), 0.6);
 	}
 
@@ -683,7 +687,51 @@ impl App {
 				chosen = None;
 			}
 		}
+		if !self.can_animate_exit(target) {
+			self.finish_now(target);
+			return;
+		}
 		self.start_exit(chosen, target, 0.85);
+	}
+
+	/// The reverse animation only makes sense when the desktop that will be
+	/// revealed behind the overlay is the one whose layout is on screen. That is
+	/// the case when no desktop switch is needed, or when the switch is instant:
+	/// the animation then lands exactly on the real windows and the switch
+	/// reveals them without a slide, so the hand-off is seamless. If only the
+	/// animated desktop switch is available, dismiss immediately instead - two
+	/// transitions in a row would be worse than a single direct one.
+	fn can_animate_exit(&mut self, target: Option<Activate>) -> bool {
+		let Some(t) = target else {
+			return true;
+		};
+		self.desktops.refresh_current();
+		let needs_switch = t.desktop.is_some_and(|d| d != self.desktops.current);
+		// Animating thumbnails back to their windows is only honest when those
+		// windows really are on the desktop that will be revealed behind the
+		// overlay. With an instant switch they are: the animation ends exactly on
+		// them and the switch reveals them without any slide. Without the instant
+		// switch the shell's animated transition would follow the reversed
+		// animation, so dismiss immediately instead of showing two in a row.
+		!needs_switch || self.desktops.has_instant_switch()
+	}
+
+	/// Dismiss immediately, hide first, then switch/focus. Used when a
+	/// different desktop has to be revealed.
+	fn finish_now(&mut self, target: Option<Activate>) {
+		debug_log("dismiss immediately");
+		self.quit = true;
+		self.anim = None;
+		self.hide_minis();
+		self.hover_thumb = None;
+		self.hover_mini = None;
+		self.hover_card = None;
+		// Hide before switching so the shell's own desktop transition is the
+		// only animation the user sees.
+		unsafe {
+			ShowWindow(self.hwnd, SW_HIDE);
+		}
+		self.activate_target(target);
 	}
 
 	/// Start the reverse animation. `chosen` is the index of the thumbnail to
@@ -741,29 +789,34 @@ impl App {
 
 		// Focus before hiding: our process is still the foreground process, so
 		// the foreground lock allows the switch.
-		if let Some(t) = target {
-			if let Some(d) = t.desktop {
-				if d != self.desktops.current {
-					self.desktops.switch_to(d);
-				}
-			}
-			unsafe {
-				if t.iconic || IsIconic(t.hwnd) != 0 {
-					ShowWindowAsync(t.hwnd, SW_RESTORE);
-					std::thread::sleep(Duration::from_millis(80));
-				}
-				if SetForegroundWindow(t.hwnd) == 0 {
-					// A synthetic Alt tap clears the foreground lock timeout.
-					keybd_event(0x12 /* VK_MENU */, 0, 0, 0);
-					keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0);
-					if SetForegroundWindow(t.hwnd) == 0 {
-						SwitchToThisWindow(t.hwnd, 0);
-					}
-				}
+		self.activate_target(target);
+		unsafe {
+			ShowWindow(self.hwnd, SW_HIDE);
+		}
+	}
+
+	fn activate_target(&mut self, target: Option<Activate>) {
+		let Some(t) = target else {
+			return;
+		};
+		if let Some(d) = t.desktop {
+			if d != self.desktops.current {
+				self.desktops.switch_to(d);
 			}
 		}
 		unsafe {
-			ShowWindow(self.hwnd, SW_HIDE);
+			if t.iconic || IsIconic(t.hwnd) != 0 {
+				ShowWindowAsync(t.hwnd, SW_RESTORE);
+				std::thread::sleep(Duration::from_millis(80));
+			}
+			if SetForegroundWindow(t.hwnd) == 0 {
+				// A synthetic Alt tap clears the foreground lock timeout.
+				keybd_event(0x12 /* VK_MENU */, 0, 0, 0);
+				keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0);
+				if SetForegroundWindow(t.hwnd) == 0 {
+					SwitchToThisWindow(t.hwnd, 0);
+				}
+			}
 		}
 	}
 
@@ -774,6 +827,9 @@ impl App {
 	fn message_loop(ptr: *mut App) -> i32 {
 		let mut msg = MSG::default();
 		loop {
+			if unsafe { (*ptr).quit } {
+				return 0;
+			}
 			let animating = unsafe { (*ptr).anim.is_some() };
 			if animating {
 				loop {

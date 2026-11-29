@@ -31,8 +31,11 @@ and shows every top-level window as a **live DWM thumbnail**:
   miniature** to jump straight to that desktop and focus that window in one go.
 * **Clicking a thumbnail** reverses the animation (the clicked thumbnail is
   raised to the top of the z-order and the others dim slightly), then the app
-  exits and the corresponding window is focused — switching virtual desktops
-  first if necessary. Minimised windows are restored.
+  exits and the corresponding window is focused - switching virtual desktops
+  first if necessary. Minimised windows are restored. When the chosen window
+  lives on another virtual desktop, the desktop switch happens **instantly**
+  just as the animation lands, so the thumbnails turn into the real windows
+  with no separate desktop-slide transition in between.
 * **Esc**, **right-click** or clicking the background plays the reverse
   animation and closes the overlay without changing focus.
 
@@ -125,10 +128,15 @@ changes fade the new thumbnails in via the DWM thumbnail opacity.
 * The ordered desktop list and desktop names are read from Explorer's
   `HKCU\...\Explorer\VirtualDesktops` registry values, which are stable across
   Windows builds.
-* Switching desktops uses the shell's own `Win+Ctrl+Left/Right` shortcut instead
-  of undocumented COM vtables whose IIDs change between Windows versions. This
-  is why switching can take a few hundred milliseconds per desktop and animates
-  the real desktop switch before the target window is focused.
+* Switching desktops uses the shell's internal
+  `IVirtualDesktopManagerInternal::SwitchDesktop`, which switches **without**
+  the slide animation (the shell's own hotkey calls a separate
+  `SwitchDesktopWithAnimation` method). That interface id and vtable layout
+  change between Windows builds, so the build number selects a known layout,
+  the object is validated with `GetCount` before use, and anything unexpected
+  makes the app fall back to the `Win+Ctrl+Left/Right` shortcut. In that
+  fallback case the overlay dismisses itself immediately instead of playing the
+  reverse animation first, so you still never get two transitions in a row.
 
 ## Known limits / design notes
 
@@ -156,6 +164,9 @@ changes fade the new thumbnails in via the DWM thumbnail opacity.
 * Windows may refuse foreground activation when the app is started from a
   background process; clicking a thumbnail always selects it, while keyboard
   shortcuts need the overlay to be focused (it is when launched normally).
+* Instant desktop switching relies on an internal shell COM interface. It is
+  version-gated and validated, with a keyboard-shortcut fallback, but a future
+  Windows update could still break it (the app then uses the fallback).
 * There is no desktop-creation UI or drag-and-drop; this is a switcher, not a
   replacement for the shell's Task View.
 

@@ -5,10 +5,12 @@
 //! exposed publicly, but Explorer stores them in per-user registry values that
 //! are stable across Windows builds, so those are read directly.
 //!
-//! Switching desktops has no public API at all. Rather than relying on
-//! undocumented COM vtables (whose IIDs change with every other Windows build)
-//! we drive the shell's own `Win+Ctrl+Left/Right` shortcut, which works on every
-//! version of Windows 10 and 11.
+//! Switching desktops has no public API at all. The shell's internal manager
+//! exposes `SwitchDesktop`, which switches *without* the slide animation. Its
+//! interface id and vtable layout change between Windows builds, so the build
+//! number selects a known layout and everything is validated before use. If
+//! that path is unavailable the shell's own `Win+Ctrl+Left/Right` shortcut is
+//! used instead (which does animate).
 
 use std::ffi::c_void;
 
@@ -83,10 +85,154 @@ impl Drop for Vdm {
 	}
 }
 
+/// Switches desktops through the shell's internal manager. `SwitchDesktop`
+/// there is the non-animated variant (the shell's own hotkey calls
+/// `SwitchDesktopWithAnimation`), which is what lets the overlay keep its
+/// reverse animation and still hand over to the target desktop instantly.
+pub struct InstantSwitcher {
+	mgr: *mut c_void,
+	desktop_iid: GUID,
+}
+
+impl InstantSwitcher {
+	fn create() -> Option<InstantSwitcher> {
+		let build = windows_build();
+		let (mgr_iid, desktop_iid) = if build >= 26100 {
+			(IID_VDMGR_26100, IID_VDESKTOP_22621)
+		} else if build >= 22621 {
+			(IID_VDMGR_22621, IID_VDESKTOP_22621)
+		} else if build >= 22000 {
+			(IID_VDMGR_22000, IID_VDESKTOP_22621)
+		} else if build >= 19041 {
+			(IID_VDMGR_19041, IID_VDESKTOP_WIN10)
+		} else {
+			return None;
+		};
+
+		unsafe {
+			let mut shell_unknown: *mut c_void = core::ptr::null_mut();
+			let hr = CoCreateInstance(
+				&CLSID_ImmersiveShell,
+				core::ptr::null_mut(),
+				CLSCTX_ALL,
+				&IID_IUnknown,
+				&mut shell_unknown,
+			);
+			if hr < 0 || shell_unknown.is_null() {
+				return None;
+			}
+
+			let mut shell: *mut c_void = core::ptr::null_mut();
+			let hr = com_query_interface(shell_unknown, &IID_IServiceProvider, &mut shell);
+			com_release(shell_unknown);
+			if hr < 0 || shell.is_null() {
+				return None;
+			}
+
+			let mut mgr: *mut c_void = core::ptr::null_mut();
+			let query_service: unsafe extern "system" fn(
+				*mut c_void,
+				*const GUID,
+				*const GUID,
+				*mut *mut c_void,
+			) -> HRESULT = core::mem::transmute(com_slot(shell, 3));
+			let hr = query_service(
+				shell,
+				&CLSID_VirtualDesktopManagerInternal,
+				&mgr_iid,
+				&mut mgr,
+			);
+			com_release(shell);
+			if hr < 0 || mgr.is_null() {
+				return None;
+			}
+
+			// Validate the vtable before ever calling a mutating method.
+			let count = manager_count(mgr);
+			if !(1..=512).contains(&count) {
+				com_release(mgr);
+				return None;
+			}
+
+			crate::ui::debug_log(&format!(
+				"instant desktop switch available (build {build}, {count} desktops)"
+			));
+			Some(InstantSwitcher { mgr, desktop_iid })
+		}
+	}
+
+	fn switch_to_index(&self, index: usize, expected: usize) -> bool {
+		unsafe {
+			if manager_count(self.mgr) != expected as i32 {
+				return false;
+			}
+
+			let mut array: *mut c_void = core::ptr::null_mut();
+			let get_desktops: unsafe extern "system" fn(
+				*mut c_void,
+				*mut *mut c_void,
+			) -> HRESULT = core::mem::transmute(com_slot(self.mgr, 7));
+			if get_desktops(self.mgr, &mut array) < 0 || array.is_null() {
+				return false;
+			}
+
+			let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+				core::mem::transmute(com_slot(array, 3));
+			let mut count = 0i32;
+			let hr = get_count(array, &mut count);
+			if hr < 0 || count != expected as i32 {
+				com_release(array);
+				return false;
+			}
+
+			let get_at: unsafe extern "system" fn(
+				*mut c_void,
+				i32,
+				*const GUID,
+				*mut *mut c_void,
+			) -> HRESULT = core::mem::transmute(com_slot(array, 4));
+			let mut desktop: *mut c_void = core::ptr::null_mut();
+			let hr = get_at(array, index as i32, &self.desktop_iid, &mut desktop);
+			com_release(array);
+			if hr < 0 || desktop.is_null() {
+				return false;
+			}
+
+			let switch_desktop: unsafe extern "system" fn(
+				*mut c_void,
+				*mut c_void,
+			) -> HRESULT = core::mem::transmute(com_slot(self.mgr, 9));
+			let hr = switch_desktop(self.mgr, desktop);
+			com_release(desktop);
+			hr >= 0
+		}
+	}
+}
+
+impl Drop for InstantSwitcher {
+	fn drop(&mut self) {
+		unsafe {
+			com_release(self.mgr);
+		}
+	}
+}
+
+unsafe fn manager_count(mgr: *mut c_void) -> i32 {
+	let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+		core::mem::transmute(com_slot(mgr, 3));
+	let mut count = 0i32;
+	if get_count(mgr, &mut count) < 0 {
+		-1
+	} else {
+		count
+	}
+}
+
 pub struct Desktops {
 	pub list: Vec<Desktop>,
 	pub current: usize,
 	pub vdm: Option<Vdm>,
+	instant: Option<InstantSwitcher>,
 }
 
 impl Desktops {
@@ -133,6 +279,7 @@ impl Desktops {
 			list,
 			current,
 			vdm: Vdm::new(),
+			instant: InstantSwitcher::create(),
 		}
 	}
 
@@ -140,13 +287,19 @@ impl Desktops {
 	/// before switching, so the hotkey count is correct even if the user moved
 	/// between desktops while the overlay was up.
 	pub fn refresh_current(&mut self) {
-		if let Some((_, b)) = read_value(VD_KEY, "CurrentVirtualDesktop") {
-			if let Some(id) = GUID::from_bytes(&b) {
-				if let Some(i) = self.list.iter().position(|d| d.id == id) {
-					self.current = i;
-				}
+		if let Some(id) = current_desktop_id() {
+			if let Some(i) = self.list.iter().position(|d| d.id == id) {
+				self.current = i;
 			}
 		}
+	}
+
+	/// True when desktops can be switched instantly, without the shell's slide
+	/// animation. The overlay only plays its reverse animation when this is the
+	/// case; otherwise it dismisses itself immediately and lets the animated
+	/// switch be the single transition.
+	pub fn has_instant_switch(&self) -> bool {
+		self.instant.is_some()
 	}
 
 	/// Returns (desktop index if it is one we know about, is on current desktop).
@@ -174,6 +327,26 @@ impl Desktops {
 		if cur == target {
 			return false;
 		}
+
+		if let Some(instant) = &self.instant {
+			if instant.switch_to_index(target, self.list.len()) {
+				let wanted = self.list[target].id;
+				// Wait for Explorer to publish the new current desktop, then give
+				// DWM a moment to uncloak the target desktop's windows.
+				for _ in 0..80 {
+					if current_desktop_id() == Some(wanted) {
+						break;
+					}
+					std::thread::sleep(std::time::Duration::from_millis(5));
+				}
+				self.current = target;
+				crate::ui::debug_log("desktop switch: instant");
+				std::thread::sleep(std::time::Duration::from_millis(45));
+				return true;
+			}
+			crate::ui::debug_log("desktop switch: instant path failed, using hotkeys");
+		}
+
 		let (vk, steps) = if target > cur {
 			(VK_RIGHT as u8, target - cur)
 		} else {
@@ -184,10 +357,15 @@ impl Desktops {
 			std::thread::sleep(std::time::Duration::from_millis(320));
 		}
 		self.current = target;
+		crate::ui::debug_log(&format!("desktop switch: hotkeys ({steps} step(s))"));
 		// Let the shell finish animating / uncloaking windows.
 		std::thread::sleep(std::time::Duration::from_millis(220));
 		true
 	}
+}
+
+fn current_desktop_id() -> Option<GUID> {
+	read_value(VD_KEY, "CurrentVirtualDesktop").and_then(|(_, b)| GUID::from_bytes(&b))
 }
 
 fn send_win_ctrl(vk: u8) {
