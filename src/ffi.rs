@@ -541,6 +541,7 @@ extern "system" {
 	pub fn DispatchMessageW(msg: *const MSG) -> LRESULT;
 	pub fn PostQuitMessage(code: i32);
 	pub fn InvalidateRect(hwnd: HWND, r: *const RECT, erase: BOOL) -> BOOL;
+	pub fn UpdateWindow(hwnd: HWND) -> BOOL;
 	pub fn BeginPaint(hwnd: HWND, ps: *mut PAINTSTRUCT) -> HDC;
 	pub fn EndPaint(hwnd: HWND, ps: *const PAINTSTRUCT) -> BOOL;
 	pub fn GetClientRect(hwnd: HWND, r: *mut RECT) -> BOOL;

@@ -106,6 +106,25 @@ impl Drop for Thumb {
 	}
 }
 
+/// Off-screen copy of the whole overlay. Everything is painted here and then
+/// blitted to the window in a single operation, so a repaint can never expose a
+/// half-drawn frame (which looked like flicker, especially on hover changes).
+struct BackBuffer {
+	dc: HDC,
+	bitmap: HBITMAP,
+	width: i32,
+	height: i32,
+}
+
+impl Drop for BackBuffer {
+	fn drop(&mut self) {
+		unsafe {
+			DeleteDC(self.dc);
+			DeleteObject(self.bitmap);
+		}
+	}
+}
+
 /// A window drawn inside a desktop miniature in the left strip.
 struct MiniThumb {
 	win: WinInfo,
@@ -208,6 +227,8 @@ pub struct App {
 	wallpaper_for: Vec<Option<usize>>,
 	bg_alpha: f64,
 	bg_prev: Option<usize>,
+	backbuffer: Option<BackBuffer>,
+	logged_first_paint: bool,
 }
 
 pub fn run(settings: Settings) -> Result<(), String> {
@@ -284,6 +305,9 @@ pub fn run(settings: Settings) -> Result<(), String> {
 	));
 	unsafe {
 		SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *app as *mut App as isize);
+		// Paint the first frame before the window is visible.
+		InvalidateRect(hwnd, core::ptr::null(), 0);
+		UpdateWindow(hwnd);
 		ShowWindow(hwnd, SW_SHOW);
 		SetWindowPos(
 			hwnd,
@@ -295,6 +319,8 @@ pub fn run(settings: Settings) -> Result<(), String> {
 			SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
 		);
 		force_foreground(hwnd);
+		UpdateWindow(hwnd);
+		DwmFlush();
 	}
 
 	let code = App::message_loop(&mut *app as *mut App);
@@ -361,6 +387,8 @@ impl App {
 			wallpaper_for: vec![None; desktop_count],
 			bg_alpha: BG_DIM,
 			bg_prev: None,
+			backbuffer: None,
+			logged_first_paint: false,
 		};
 		app.load_wallpapers(can_load_wallpaper);
 		app.rebuild_minis();
@@ -1038,6 +1066,7 @@ impl App {
 					return 0;
 				}
 				unsafe {
+					UpdateWindow((*ptr).hwnd);
 					DwmFlush();
 				}
 			} else {
@@ -1167,6 +1196,42 @@ impl App {
 		self.dive = None;
 		unsafe {
 			ShowWindow(self.hwnd, SW_HIDE);
+		}
+	}
+
+	fn ensure_backbuffer(&mut self, width: i32, height: i32) -> HDC {
+		if let Some(backbuffer) = &self.backbuffer {
+			if backbuffer.width == width && backbuffer.height == height {
+				return backbuffer.dc;
+			}
+		}
+		self.backbuffer = None;
+
+		unsafe {
+			let screen = GetDC(0);
+			if screen == 0 {
+				return 0;
+			}
+			let dc = CreateCompatibleDC(screen);
+			let bitmap = CreateCompatibleBitmap(screen, width.max(1), height.max(1));
+			ReleaseDC(0, screen);
+			if dc == 0 || bitmap == 0 {
+				if dc != 0 {
+					DeleteDC(dc);
+				}
+				if bitmap != 0 {
+					DeleteObject(bitmap);
+				}
+				return 0;
+			}
+			SelectObject(dc, bitmap);
+			self.backbuffer = Some(BackBuffer {
+				dc,
+				bitmap,
+				width,
+				height,
+			});
+			self.backbuffer.as_ref().map(|b| b.dc).unwrap_or(0)
 		}
 	}
 
@@ -1323,13 +1388,35 @@ impl App {
 	/* -------------------------------------------------------------- */
 
 	fn on_paint(&mut self) {
+		if !self.logged_first_paint {
+			self.logged_first_paint = true;
+			debug_log(&format!(
+				"first paint (bg_alpha={:.2}, wallpaper={})",
+				self.bg_alpha,
+				self.wallpaper_for
+				. get(self.view)
+				. copied()
+				. flatten()
+				. is_some()
+			));
+		}
 		let mut ps = PAINTSTRUCT::default();
 		let hdc = unsafe { BeginPaint(self.hwnd, &mut ps) };
 		if hdc == 0 {
 			return;
 		}
+
+		let mut client = RECT::default();
+		unsafe {
+			GetClientRect(self.hwnd, &mut client);
+		}
+		let width = client.width();
+		let height = client.height();
+		let backbuffer = self.ensure_backbuffer(width, height);
+		let target = if backbuffer != 0 { backbuffer } else { hdc };
+
 		let c = Canvas {
-			hdc,
+			hdc: target,
 			dpi: self.dpi,
 			origin: (self.screen.left, self.screen.top),
 		};
@@ -1355,6 +1442,12 @@ impl App {
 			}
 			for i in 0..self.thumbs.len() {
 				self.paint_thumb(&c, i);
+			}
+		}
+
+		if backbuffer != 0 {
+			unsafe {
+				BitBlt(hdc, 0, 0, width, height, backbuffer, 0, 0, SRCCOPY);
 			}
 		}
 
