@@ -340,6 +340,8 @@ pub struct App {
 	scene_rev: u64,
 	strip_layer: Option<StripLayer>,
 	taskbar: Option<Taskbar>,
+	/// The screen as it looked when a dive started, used as its backdrop.
+	dive_bg: Option<Capture>,
 	/// Windows that were above the taskbar when the overlay opened (usually
 	/// just topmost ones); the taskbar thumbnail is inserted below them.
 	taskbar_above: Vec<HWND>,
@@ -520,6 +522,7 @@ impl App {
 			scene_rev: 0,
 			strip_layer: None,
 			taskbar: None,
+			dive_bg: None,
 			taskbar_above: Vec::new(),
 			strip_dx: 0.0,
 			taskbar_dy: 0.0,
@@ -816,6 +819,12 @@ impl App {
 			);
 			(mini.desktop, mini.card, from, to)
 		};
+
+		// Freeze what the user is looking at now, so the zoom starts from that
+		// picture instead of a black screen.
+		self.dive_bg = self
+			. compose_backdrop()
+			. or_else(|| Capture::grab_screen(self.screen));
 
 		// Everything except the chosen miniature leaves the stage.
 		self.thumbs.clear();
@@ -1355,6 +1364,7 @@ impl App {
 			mini.thumbs.clear();
 		}
 		self.dive = None;
+		self.dive_bg = None;
 		self.taskbar = None;
 		unsafe {
 			ShowWindow(self.hwnd, SW_HIDE);
@@ -1830,7 +1840,11 @@ impl App {
 			origin: (self.screen.left, self.screen.top),
 		};
 		if self.dive.is_some() {
-			c.fill(self.screen, THEME.bg);
+			if let Some(bg) = &self.dive_bg {
+				bg.draw_at(target, 0, 0);
+			} else {
+				c.fill(self.screen, THEME.bg);
+			}
 			self.paint_dive(&c);
 		} else {
 			// The background, wallpaper and strip only change with the view or
@@ -1888,6 +1902,46 @@ impl App {
 		unsafe {
 			EndPaint(self.hwnd, &ps);
 		}
+	}
+
+	/// Background and strip as they look right now, painted into a still. The
+	/// window's own DWM thumbnails are not part of its surface, so they cannot be
+	/// captured - the dive simply starts from the desktop wallpaper, with the
+	/// strip in place, and the zooming card on top.
+	fn compose_backdrop(&self) -> Option<Capture> {
+		let width = self.screen.w().round() as i32;
+		let height = self.screen.h().round() as i32;
+		if width <= 0 || height <= 0 {
+			return None;
+		}
+		let bg = Capture::blank(width, height)?;
+		let dc = bg.dc();
+		unsafe {
+			if let Some(scene) = &self.scene {
+				BitBlt(dc, 0, 0, width, height, scene.dc, 0, 0, SRCCOPY);
+			} else {
+				let c = Canvas {
+					hdc: dc,
+					dpi: self.dpi,
+					origin: (self.screen.left, self.screen.top),
+				};
+				self.paint_scene_background(&c);
+			}
+			if let Some(strip) = &self.strip_layer {
+				BitBlt(
+					dc,
+					(self.strip.left - self.screen.left).round() as i32,
+					(self.strip.top - self.screen.top).round() as i32,
+					strip.key.width,
+					strip.key.height,
+					strip.dc,
+					0,
+					0,
+					SRCCOPY,
+				);
+			}
+		}
+		Some(bg)
 	}
 
 	fn paint_dive(&self, c: &Canvas) {

@@ -190,8 +190,11 @@ everything flies back.
 Clicking a window inside a *miniature* of another desktop uses a dedicated
 "dive" transition: the card grows from its place in the strip to the full
 screen while every window thumbnail inside it moves to that window's real
-rectangle, both driven by the same cubic ease-in/ease-out. The instant desktop
-switch at the end reveals the real windows exactly where the thumbnails landed.
+rectangle, both driven by the same cubic ease-in/ease-out. The screen it grows
+over is a still of the wallpaper and the strip taken at the moment of the
+click, so the zoom starts from the desktop instead of a black screen. The
+instant desktop switch at the end reveals the real windows exactly where the
+thumbnails landed.
 
 Wallpapers are decoded once per desktop with GDI+ and laid out the way Windows
 lays out the desktop wallpaper (`HKCU\Control Panel\Desktop\WallpaperStyle`:
