@@ -1,9 +1,9 @@
-# taskview2
+# ImmersiveExposé
 
 A spatial, Task View–like window switcher for Windows, written in pure Rust with
 **no third-party crates** — just a small hand-written Win32 layer.
 
-![taskview2](docs/screenshot.png)
+![ImmersiveExposé](docs/screenshot.png)
 
 ## What it does
 
@@ -50,9 +50,9 @@ tray menu. The overlay shows every top-level window as a **live DWM thumbnail**:
 
 ## Hot corner and tray
 
-With no arguments `taskview2` starts as a small resident utility: a
+With no arguments `ImmersiveExposé` starts as a small resident utility: a
 notification-area icon plus a hot corner in the top-left of whichever monitor
-the pointer is on. (It shows up as **ImmersiveExpos?** in the tray.)
+the pointer is on. (It shows up as **ImmersiveExposé** in the tray.)
 
 * Resting the pointer in the corner for **400 ms** opens the overlay there; a
   quick pass through does nothing. The corner is 4 px at 96 DPI, scaled by that
@@ -64,7 +64,7 @@ the pointer is on. (It shows up as **ImmersiveExpos?** in the tray.)
   again, and there is a 1200 ms cooldown. If the program starts with the pointer
   already in the corner, it waits for it to leave first.
 * **Double-click** the tray icon to open the overlay. **Right-click** for
-  *Open ImmersiveExpos?*, *Pause hot corner detection* (checkable) and *Exit*.
+  *Open ImmersiveExposé*, *Pause hot corner detection* (checkable) and *Exit*.
   While paused the icon turns grey and the tooltip says so; the pause is not
   kept across restarts, and resuming while the pointer is in the corner requires
   leaving it first.
@@ -95,7 +95,7 @@ own; it only imports DLLs that ship with Windows.
 ### Diagnostics
 
 ```powershell
-taskview2 --list      # desktops, windows and why other windows were ignored
+ImmersiveExposé --list      # desktops, windows and why other windows were ignored
 ```
 
 ```
@@ -113,7 +113,7 @@ OPTIONS
   -h, --help                  show help
 ```
 
-Set the `TASKVIEW_DEBUG` environment variable to a file path to log the computed
+Set the `IMMERSIVE_DEBUG` environment variable to a file path to log the computed
 layout (scale, positions, original positions) for every view.
 
 ## How the layout is computed
@@ -292,7 +292,7 @@ quarter-size copy.
 # --target x86_64-pc-windows-gnu to the cargo commands below.
 cargo test                     # layout invariants and random cases
 cargo run -- --list
-$env:TASKVIEW_DEBUG="$PWD\layout.log"; cargo run
+$env:IMMERSIVE_DEBUG="$PWD\layout.log"; cargo run
 ```
 
 `tools/diff.py` compares a desktop screenshot with the overlay's first frame to

@@ -1,4 +1,4 @@
-# Builds taskview2 with whichever Windows toolchain is available.
+# Builds ImmersiveExposé with whichever Windows toolchain is available.
 # Preference: MSVC if its linker is on PATH, otherwise the GNU target.
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -16,5 +16,5 @@ Write-Host "Building for $target ..."
 cmd /c "cargo build --release --target $target 2>&1"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$exe = Join-Path $PWD "target\$target\release\taskview2.exe"
+$exe = Join-Path $PWD "target\$target\release\ImmersiveExposé.exe"
 Write-Host "Done: $exe"

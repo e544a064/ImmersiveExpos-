@@ -53,7 +53,7 @@ pub fn geometry(screen: Rect, dpi: f64, strip_w: f64) -> Geometry {
 }
 
 pub(crate) fn debug_log(msg: &str) {
-	if let Ok(path) = std::env::var("TASKVIEW_DEBUG") {
+	if let Ok(path) = std::env::var("IMMERSIVE_DEBUG") {
 		use std::sync::atomic::{AtomicU64, Ordering};
 		use std::sync::OnceLock;
 		static START: OnceLock<std::time::Instant> = OnceLock::new();
@@ -395,8 +395,8 @@ pub fn run(settings: Settings) -> Result<(), String> {
 	);
 
 	let instance = unsafe { GetModuleHandleW(core::ptr::null()) };
-	let class_name = wide("TaskView2Overlay");
-	let window_name = wide("taskview2");
+	let class_name = wide("ImmersiveExposeOverlay");
+	let window_name = wide("ImmersiveExposé");
 	let wc = WNDCLASSEXW {
 		style: 0x0002 | 0x0001, // CS_HREDRAW | CS_VREDRAW
 		lpfnWndProc: Some(wndproc),
@@ -2351,7 +2351,7 @@ fn capture_taskbar(screen: Rect) -> Option<Taskbar> {
 		ReleaseDC(0, screen_dc);
 
 		let instance = GetModuleHandleW(core::ptr::null());
-		let class = wide("TaskView2Taskbar");
+		let class = wide("ImmersiveExposeTaskbar");
 		let wc = WNDCLASSEXW {
 			lpfnWndProc: Some(taskbar_proc),
 			hInstance: instance,

@@ -1,5 +1,5 @@
 [package]
-name = "taskview2"
+name = "immersive-expose"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
@@ -7,7 +7,7 @@ description = "A spatial task switcher for Windows, written in pure Rust"
 license = "GPL-3.0-only"
 
 [[bin]]
-name = "taskview2"
+name = "ImmersiveExposé"
 path = "src/main.rs"
 
 [profile.release]

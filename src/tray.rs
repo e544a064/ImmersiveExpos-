@@ -72,7 +72,7 @@ struct Tray {
 }
 
 pub fn run(settings: Settings, options: CornerOptions) -> Result<(), String> {
-	let class = wide("TaskView2Tray");
+	let class = wide("ImmersiveExposeTray");
 
 	unsafe {
 		// A second launch just asks the running instance to open the overlay.
@@ -189,7 +189,7 @@ fn open_overlay(tray: *mut Tray) {
 		SetTimer((*tray).hwnd, TIMER_POLL, POLL_MS, 0);
 		if let Err(err) = result {
 			ui::debug_log(&format!("overlay failed: {err}"));
-			(*tray).balloon("ImmersiveExpos? could not open", &err);
+			(*tray).balloon("ImmersiveExposé could not open", &err);
 		}
 	}
 }

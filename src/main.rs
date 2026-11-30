@@ -1,4 +1,4 @@
-//! taskview2 – a spatial, pure-Rust take on the Windows Task View.
+//! ImmersiveExposé – a spatial, pure-Rust take on the Windows Task View.
 #![windows_subsystem = "windows"]
 
 mod desktops;
@@ -150,9 +150,9 @@ fn main() {
 
 fn print_help() {
 	println!(
-		"taskview2 {}\n\
+		"ImmersiveExposé {}\n\
 		 A spatial task switcher with a hot corner and a tray icon.\n\n\
-		 USAGE:\n	taskview2 [OPTIONS]\n\n\
+		 USAGE:\n	ImmersiveExposé [OPTIONS]\n\n\
 		 By default the program stays in the notification area and opens the\n\
 		 overlay when the pointer rests in the top-left corner of a screen.\n\n\
 		 OPTIONS:\n\
@@ -232,8 +232,8 @@ fn print_list() {
 }
 
 fn show_error(message: &str) {
-	let text = wide(&format!("taskview2 could not start:\n\n{message}"));
-	let caption = wide("taskview2");
+	let text = wide(&format!("ImmersiveExposé could not start:\n\n{message}"));
+	let caption = wide("ImmersiveExposé");
 	unsafe {
 		MessageBoxW(
 			0,
