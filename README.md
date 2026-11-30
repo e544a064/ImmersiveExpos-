@@ -92,6 +92,22 @@ The result is one self-contained executable (~510 KB). `.cargo/config.toml`
 enables the static CRT, so the exe needs no redistributable and no DLLs of its
 own; it only imports DLLs that ship with Windows.
 
+### Releases
+
+Pushing a tag that starts with `v` runs `.github/workflows/release.yml` on a
+Windows runner: it tests, lints and builds the static-CRT executable, then
+attaches `ImmersiveExpose-<tag>-windows-x64.zip` (the exe, this README, the
+license and a SHA-256 checksum) to a new GitHub release.
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+The workflow can also be started by hand (Actions → Release → Run
+workflow) for an existing tag; running it again replaces the assets of the
+release that is already published.
+
 ### Diagnostics
 
 ```powershell
