@@ -478,10 +478,11 @@ impl Session {
 		};
 		let dur = (self.apps[source].duration_ms * 1.05 / 1000.0).max(0.16);
 		let start = Instant::now();
+		let desktop = win.desktop.unwrap_or(0);
 		if let Some(up) = self.apps[source].begin_dive(mini, &win, start, dur) {
 			for (i, app) in self.apps.iter_mut().enumerate() {
 				if i != source {
-					app.start_leave(start, dur, up);
+					app.start_leave(start, dur, up, desktop);
 				}
 			}
 			self.close = Some(Close {
@@ -1597,9 +1598,10 @@ impl App {
 		})
 	}
 
-	/// The shared half of a dive on a monitor that was not clicked: the current
-	/// windows and the strip leave, the taskbar comes back, but nothing flies.
-	fn start_leave(&mut self, start: Instant, dur: f64, up: bool) {
+	/// The other half of a dive on a monitor that was not clicked: the current
+	/// windows and the strip leave, the target desktop's windows come in from
+	/// the opposite edge, and the taskbar returns to its real place.
+	fn start_leave(&mut self, start: Instant, dur: f64, up: bool, desktop: usize) {
 		self.anim = None;
 		self.hover_thumb = None;
 		self.hover_mini = None;
@@ -1610,22 +1612,61 @@ impl App {
 			1.0
 		} * (self.screen.h() + 80.0 * self.dpi / 96.0);
 		let leave_from: Vec<Rect> = self.thumbs.iter().map(|t| t.cur).collect();
-		let leave_to: Vec<Rect> = (
-			leave_from
+		let leave_to: Vec<Rect> = leave_from
 			. iter()
 			. map(|r| r.translate(0.0, travel))
-			. collect()
-		);
+			. collect();
+
+		// The target desktop's windows on this monitor enter from the edge the
+		// current ones are leaving towards the other side of, so the two sheets
+		// cross like a page turn instead of popping in at the switch.
+		let mut from: Vec<Rect> = Vec::new();
+		let mut to: Vec<Rect> = Vec::new();
+		let mut windows: Vec<(HWND, bool)> = Vec::new();
+		if let Some(mini) = self.minis.iter().find(|m| m.desktop == desktop) {
+			for thumb in &mini.thumbs {
+				let dest = self.start_rect_for(thumb.win.rect);
+				from.push(dest.translate(0.0, -travel));
+				to.push(dest);
+				windows.push((thumb.win.hwnd, thumb.capture.is_none()));
+			}
+		}
+
+		// Same stacking as the clicked monitor: bottom first, the taskbar at
+		// its real slot, every incoming window above the leaving ones.
+		let hwnds: Vec<HWND> = windows.iter().map(|(hwnd, _)| *hwnd).collect();
+		let order = stack_order(&hwnds, None, &self.taskbar_above, self.taskbar.is_some());
+		let mut flight: Vec<Option<HTHUMBNAIL>> = vec![None; hwnds.len()];
+		for slot in order {
+			match slot {
+				None => self.register_taskbar_thumb(),
+				Some(i) => {
+					if windows[i].1 {
+						flight[i] = thumbs::register(self.hwnd, hwnds[i]);
+					}
+				}
+			}
+		}
+		for (i, handle) in flight.iter().enumerate() {
+			if let (Some(h), Some(rect)) = (handle, from.get(i)) {
+				thumbs::apply(*h, self.to_client(*rect), 255);
+			}
+		}
+		debug_log(&format!(
+			"leave desktop {desktop}: {} incoming window(s)",
+			windows.len()
+		));
+
 		self.dive = Some(Dive {
 			start_at: start,
 			dur,
-			desktop: self.view,
+			desktop,
 			leave_from,
 			leave_to,
-			from: Vec::new(),
-			to: Vec::new(),
-			cur: Vec::new(),
-			flight: Vec::new(),
+			cur: from.clone(),
+			from,
+			to,
+			flight,
 			strip_from: self.strip_dx,
 			taskbar_from: self.taskbar_dy,
 			progress: 0.0,

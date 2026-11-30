@@ -215,11 +215,13 @@ when it is earlier), the strip slides away with the target miniature's
 wallpaper, and the target desktop's windows fly out of the miniature to the
 windows' real rectangles, with the clicked one raised on top. Each of those
 windows gets its own thumbnail copy for the flight, so the miniature keeps its
-previews as they leave. The wallpaper of the main view never moves, and the
-windows and taskbar are stacked and brought back exactly like the ordinary
-close animation, so the bar slides into its real place under the incoming
-windows. The instant desktop switch at the end reveals the real windows exactly
-where they landed.
+previews as they leave. On the other monitors the same two sheets cross: their
+current windows leave through the same edge while the target desktop's windows
+come in from the opposite one, so nothing pops in at the switch. The wallpaper
+of the main view never moves, and the windows and taskbar are stacked and
+brought back exactly like the ordinary close animation, so the bar slides into
+its real place under the incoming windows. The instant desktop switch at the
+end reveals the real windows exactly where they landed.
 
 Wallpapers are decoded once per desktop with GDI+ and laid out the way Windows
 lays out the desktop wallpaper (`HKCU\Control Panel\Desktop\WallpaperStyle`:
