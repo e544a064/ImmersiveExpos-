@@ -383,30 +383,6 @@ impl Wallpaper {
 		}
 	}
 
-	/// Fast variant for the growing dive card: nearest-neighbour scaling keeps
-	/// the per-frame cost low while the card is covering a large area.
-	pub fn draw_fast(&self, dest: HDC, rect: Rect) {
-		let (dx, dy, right, bottom) = rect.to_i32();
-		let dw = (right - dx).max(1);
-		let dh = (bottom - dy).max(1);
-		let src_aspect = self.width as f64 / self.height.max(1) as f64;
-		let dst_aspect = dw as f64 / dh as f64;
-		let (sx, sy, sw, sh) = if src_aspect > dst_aspect {
-			let sw = (self.height as f64 * dst_aspect).round().max(1.0) as i32;
-			((self.width - sw) / 2, 0, sw.min(self.width), self.height)
-		} else {
-			let sh = (self.width as f64 / dst_aspect).round().max(1.0) as i32;
-			(0, (self.height - sh) / 2, self.width, sh.min(self.height))
-		};
-
-		unsafe {
-			SetStretchBltMode(dest, 3); // COLORONCOLOR
-			let mut previous = POINT::default();
-			SetBrushOrgEx(dest, 0, 0, &mut previous);
-			StretchBlt(dest, dx, dy, dw, dh, self.dc, sx, sy, sw, sh, SRCCOPY);
-		}
-	}
-
 	/// Small-copy variant used by the desktop miniatures and their hover state.
 	pub fn draw_mini(&self, dest: HDC, rect: Rect) {
 		if self.mini_dc == 0 || self.mini_bitmap == 0 {

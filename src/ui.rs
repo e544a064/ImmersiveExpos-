@@ -139,6 +139,7 @@ struct SceneKey {
 	view: usize,
 	current: usize,
 	exiting: bool,
+	diving: bool,
 	rev: u64,
 }
 
@@ -196,76 +197,6 @@ impl Drop for TaskbarGfx {
 		unsafe {
 			DeleteDC(self.dc);
 			DeleteObject(self.bitmap);
-		}
-	}
-}
-
-/// A helper window that paints a bitmap and can be used as a DWM thumbnail
-/// source. The dive card uses one so it can be stacked above the live window
-/// thumbnails, which a painted card could never be.
-struct StillWindow {
-	hwnd: HWND,
-	/// Kept alive for its Drop (deletes the bitmap); the window paints from it.
-	_gfx: Box<TaskbarGfx>,
-}
-
-impl StillWindow {
-	fn create(rect: Rect, dc: HDC, bitmap: HBITMAP) -> Option<StillWindow> {
-		unsafe {
-			let class = wide("TaskView2Still");
-			let instance = GetModuleHandleW(core::ptr::null());
-			let wc = WNDCLASSEXW {
-				lpfnWndProc: Some(taskbar_proc),
-				hInstance: instance,
-				lpszClassName: class.as_ptr(),
-				..Default::default()
-			};
-			if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-				DeleteDC(dc);
-				DeleteObject(bitmap);
-				return None;
-			}
-			let gfx = Box::new(TaskbarGfx { dc, bitmap });
-			let hwnd = CreateWindowExW(
-				WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-				class.as_ptr(),
-				core::ptr::null(),
-				WS_POPUP,
-				rect.left.round() as i32,
-				rect.top.round() as i32,
-				rect.w().round().max(1.0) as i32,
-				rect.h().round().max(1.0) as i32,
-				0,
-				0,
-				instance,
-				core::ptr::null_mut(),
-			);
-			if hwnd == 0 {
-				return None;
-			}
-			SetWindowLongPtrW(hwnd, GWLP_USERDATA, &*gfx as *const TaskbarGfx as isize);
-			ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-			UpdateWindow(hwnd);
-			Some(StillWindow { hwnd, _gfx: gfx })
-		}
-	}
-
-	/// Repaint the still and push it to the window's surface.
-	fn update(&self, paint: impl FnOnce(HDC)) {
-		paint(self._gfx.dc);
-		unsafe {
-			InvalidateRect(self.hwnd, core::ptr::null(), 0);
-			UpdateWindow(self.hwnd);
-			GdiFlush();
-		}
-	}
-}
-
-impl Drop for StillWindow {
-	fn drop(&mut self) {
-		unsafe {
-			SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-			DestroyWindow(self.hwnd);
 		}
 	}
 }
@@ -353,29 +284,34 @@ struct Anim {
 	/// Slide the strip and the taskbar snapshot with this animation (only for
 	/// opening the overlay and closing it, not for view switches).
 	slide: bool,
+	strip_from: f64,
+	taskbar_from: f64,
 }
 
 /// The "dive into a desktop" transition used when a window is clicked inside a
-/// miniature of a non-current desktop: the card grows to fill the screen while
-/// its window thumbnails fly to their real on-screen rectangles. The instant
-/// desktop switch at the end then reveals the real windows exactly there.
+/// miniature of a non-current desktop: the current desktop's windows slide off
+/// one edge, the strip slides away, and the clicked desktop's windows fly out
+/// of the miniature to their real on-screen rectangles. The instant desktop
+/// switch at the end then reveals the real windows exactly there.
 struct Dive {
 	start_at: Instant,
 	dur: f64,
 	/// Index into `minis` of the desktop being zoomed into.
 	desktop: usize,
-	card_from: Rect,
-	card_to: Rect,
-	card: Rect,
+	/// The main view's thumbnails: from their packed rectangles to off-screen.
+	leave_from: Vec<Rect>,
+	leave_to: Vec<Rect>,
+	/// The clicked miniature's windows: from the strip to their real places.
 	from: Vec<Rect>,
 	to: Vec<Rect>,
 	cur: Vec<Rect>,
 	/// DWM thumbnails for the dive's own copy of each miniature window; `None`
 	/// for snapshotted (minimised) ones, which are drawn from the miniature.
 	flight: Vec<Option<HTHUMBNAIL>>,
-	/// The card itself, as a thumbnail of its wallpaper still, so it is stacked
-	/// above the overlay's live window thumbnails.
-	card_thumb: Option<HTHUMBNAIL>,
+	/// Strip and taskbar positions when the dive started, so an interrupted
+	/// opening animation does not make them jump.
+	strip_from: f64,
+	taskbar_from: f64,
 	target: Activate,
 }
 
@@ -383,9 +319,6 @@ impl Drop for Dive {
 	fn drop(&mut self) {
 		for handle in self.flight.iter_mut().flatten() {
 			thumbs::unregister(*handle);
-		}
-		if let Some(h) = self.card_thumb.take() {
-			thumbs::unregister(h);
 		}
 	}
 }
@@ -426,9 +359,6 @@ pub struct App {
 	scene_rev: u64,
 	strip_layer: Option<StripLayer>,
 	taskbar: Option<Taskbar>,
-	/// Helper window painting a desktop's wallpaper, used as the dive card.
-	dive_card: Option<StillWindow>,
-	dive_card_thumb: Option<HTHUMBNAIL>,
 	/// Windows that were above the taskbar when the overlay opened (usually
 	/// just topmost ones); the taskbar thumbnail is inserted below them.
 	taskbar_above: Vec<HWND>,
@@ -610,8 +540,6 @@ impl App {
 			strip_layer: None,
 			taskbar: None,
 			taskbar_above: Vec::new(),
-			dive_card: None,
-			dive_card_thumb: None,
 			strip_dx: 0.0,
 			taskbar_dy: 0.0,
 			mini_dx: 0.0,
@@ -631,24 +559,6 @@ impl App {
 		app.mini_dx = app.strip_dx.round();
 		app.rebuild_minis();
 		app.rebuild_view(false, settings.hold_ms);
-		// The dive card is a still of a desktop's wallpaper. Its helper window
-		// has to exist before the overlay covers the screen: DWM never composes
-		// a window that is only ever created while fully occluded, and a
-		// thumbnail of it would stay empty.
-		app.dive_card = app.make_still();
-		if let Some(still) = &app.dive_card {
-			let h = thumbs::register(app.hwnd, still.hwnd);
-			if let Some(h) = h {
-				thumbs::hide(h);
-			}
-			debug_log(&format!(
-				"dive card helper={:#X} thumbnail={:?}",
-				still.hwnd, h
-			));
-			app.dive_card_thumb = h;
-		} else {
-			debug_log("dive card helper could not be created");
-		}
 		app
 	}
 
@@ -894,9 +804,9 @@ impl App {
 		self.start_exit(chosen, Some(target), 0.6);
 	}
 
-	/// Start the zoom-into-the-desktop transition for a window clicked inside a
-	/// miniature of a non-current desktop. Returns false when that transition
-	/// does not apply (no switch needed, or no instant switch available), in
+	/// Start the dive into another desktop for a window clicked inside one of its
+	/// miniatures. Returns false when the transition does not apply (the window
+	/// is already on the current desktop, or the switch cannot be instant), in
 	/// which case the caller falls back to the ordinary activation path.
 	fn begin_dive(&mut self, mini_index: usize, win: &WinInfo) -> bool {
 		if self.dive.is_some() || self.exit_started() {
@@ -908,14 +818,23 @@ impl App {
 			return false;
 		}
 
-		let (desktop, card_from, from, to) = {
+		let (desktop, clicked, from, to, windows) = {
 			let Some(mini) = self.minis.get(mini_index) else {
 				return false;
 			};
 			if mini.thumbs.is_empty() {
 				return false;
 			}
-			let from: Vec<Rect> = mini.thumbs.iter().map(|t| t.rect).collect();
+			// The strip may still be sliding in; start the copies where the
+			// miniature is right now.
+			let dx = self.strip_dx;
+			let from: Vec<Rect> = (
+				mini
+				. thumbs
+				. iter()
+				. map(|t| t.rect.translate(dx, 0.0))
+				. collect()
+			);
 			let to: Vec<Rect> = (
 				mini
 				. thumbs
@@ -923,143 +842,96 @@ impl App {
 				. map(|t| self.start_rect_for(t.win.rect))
 				. collect()
 			);
-			(mini.desktop, mini.card, from, to)
+			let clicked = mini.thumbs.iter().position(|t| t.win.hwnd == win.hwnd);
+			let windows: Vec<(HWND, bool)> = (
+				mini
+				. thumbs
+				. iter()
+				. map(|t| (t.win.hwnd, t.capture.is_none()))
+				. collect()
+			);
+			(mini.desktop, clicked, from, to, windows)
 		};
 
-		// The overlay stays exactly as it is (wallpaper, strip and every live
-		// thumbnail); only an intro animation is stopped.
 		self.anim = None;
 		self.hover_thumb = None;
 		self.hover_mini = None;
 		self.hover_card = None;
 
-		// The card: the target desktop's wallpaper in a helper window, shown as
-		// a thumbnail above the live thumbnails. It would be impossible to paint
-		// it there directly, because DWM composites the thumbnails over our
-		// surface.
-		if let (Some(still), Some(wallpaper)) = (
-			&self.dive_card,
-			self.wallpaper_for
-			. get(desktop)
-			. copied()
-			. flatten()
-			. and_then(|i| self.wallpapers.get(i)),
-		) {
-			let screen = self.screen;
-			still.update(|dc| unsafe {
-				let brush = CreateSolidBrush(THEME.bg);
-				let full = RECT {
-					left: 0,
-					top: 0,
-					right: screen.w().round() as i32,
-					bottom: screen.h().round() as i32,
-				};
-				FillRect(dc, &full, brush);
-				DeleteObject(brush);
-				wallpaper.draw_fast(dc, Rect::new(0.0, 0.0, screen.w(), screen.h()));
-			});
-		}
-		// Re-register the card now: a view switch re-registers every live
-		// thumbnail, and the latest registration is the one that stacks on top.
-		let card_thumb = match &self.dive_card {
-			Some(still) => {
-				if let Some(old) = self.dive_card_thumb.take() {
-					thumbs::unregister(old);
+		// The copies stack like any other window thumbnails: bottom first, the
+		// taskbar at its real slot, and the clicked window raised last.
+		let hwnds: Vec<HWND> = windows.iter().map(|(hwnd, _)| *hwnd).collect();
+		let order = stack_order(&hwnds, clicked, &self.taskbar_above, self.taskbar.is_some());
+		let mut flight: Vec<Option<HTHUMBNAIL>> = vec![None; hwnds.len()];
+		for slot in order {
+			match slot {
+				None => self.register_taskbar_thumb(),
+				Some(i) => {
+					if windows[i].1 {
+						flight[i] = thumbs::register(self.hwnd, hwnds[i]);
+					}
 				}
-				let h = thumbs::register(self.hwnd, still.hwnd);
-				self.dive_card_thumb = h;
-				h
-			}
-			None => None,
-		};
-		// Keep the taskbar above the card, as it is on the real desktop.
-		self.register_taskbar_thumb();
-
-		// The dive's own copy of the miniature's windows, so the miniature keeps
-		// its previews while these fly to the real rectangles.
-		let mut flight = Vec::with_capacity(from.len());
-		if let Some(mini) = self.minis.get(mini_index) {
-			for thumb in &mini.thumbs {
-				flight.push(if thumb.capture.is_none() {
-					thumbs::register(self.hwnd, thumb.win.hwnd)
-				} else {
-					None
-				});
 			}
 		}
 
-		let target = Activate {
-			hwnd: win.hwnd,
-			desktop: win.desktop,
-			iconic: win.iconic,
-		};
+		// The clicked miniature's own previews are replaced by the copies, so
+		// they must not slide away with the strip underneath them. A preview
+		// that could not be copied stays where it is and leaves with the strip.
+		if let Some(mini) = self.minis.get_mut(mini_index) {
+			for (i, t) in mini.thumbs.iter_mut().enumerate() {
+				if flight.get(i).is_some_and(Option::is_some) {
+					if let Some(h) = t.dwm.take() {
+						thumbs::unregister(h);
+					}
+				}
+			}
+		}
+
+		for (i, handle) in flight.iter().enumerate() {
+			if let (Some(h), Some(rect)) = (handle, from.get(i)) {
+				thumbs::apply(*h, self.to_client(*rect), 255);
+			}
+		}
+
+		// The current desktop leaves towards the top when the target is later in
+		// the list and towards the bottom when it is earlier, like a page turn.
+		let travel = if desktop > self.desktops.current {
+			-1.0
+		} else {
+			1.0
+		} * (self.screen.h() + 80.0 * self.dpi / 96.0);
+		let leave_from: Vec<Rect> = self.thumbs.iter().map(|t| t.cur).collect();
+		let leave_to: Vec<Rect> = leave_from
+			. iter()
+			. map(|r| r.translate(0.0, travel))
+			. collect();
+
+		let taskbar_from = self.taskbar_dy;
 		self.dive = Some(Dive {
 			start_at: Instant::now(),
 			dur: (self.duration_ms * 1.05 / 1000.0).max(0.16),
 			desktop,
-			card_from,
-			card_to: self.screen,
-			card: card_from,
+			leave_from,
+			leave_to,
 			cur: from.clone(),
 			from,
 			to,
 			flight,
-			card_thumb,
-			target,
+			strip_from: self.strip_dx,
+			taskbar_from,
+			target: Activate {
+				hwnd: win.hwnd,
+				desktop: win.desktop,
+				iconic: win.iconic,
+			},
 		});
-		if let Some(dive) = &self.dive {
-			if let Some(h) = dive.card_thumb {
-				thumbs::apply(h, self.to_client(card_from), 255);
-			}
-			for (i, handle) in dive.flight.iter().enumerate() {
-				if let (Some(h), Some(rect)) = (handle, dive.cur.get(i)) {
-					thumbs::apply(*h, self.to_client(*rect), 255);
-				}
-			}
-		}
 		debug_log(&format!(
 			"dive into desktop {desktop} for hwnd {:#X}",
-			target.hwnd
+			win.hwnd
 		));
 		self.update_cursor();
 		self.invalidate();
 		true
-	}
-
-	/// The dive card's helper window. It starts as a copy of the desktop (the
-	/// overlay may already be up by the time it is shown, and it covers exactly
-	/// the same rectangle), and is repainted with the target wallpaper when a
-	/// dive starts. Keeping it on screen behind the topmost overlay is what
-	/// makes DWM compose it: a window only ever shown while fully covered would
-	/// never be drawn, and its thumbnail would stay empty.
-	fn make_still(&self) -> Option<StillWindow> {
-		let (left, top) = (self.screen.left.round() as i32, self.screen.top.round() as i32);
-		let width = self.screen.w().round().max(1.0) as i32;
-		let height = self.screen.h().round().max(1.0) as i32;
-		let prepared = unsafe {
-			let screen = GetDC(0);
-			if screen == 0 {
-				return None;
-			}
-			let dc = CreateCompatibleDC(screen);
-			let bitmap = CreateCompatibleBitmap(screen, width, height);
-			if dc == 0 || bitmap == 0 {
-				if dc != 0 {
-					DeleteDC(dc);
-				}
-				if bitmap != 0 {
-					DeleteObject(bitmap);
-				}
-				ReleaseDC(0, screen);
-				return None;
-			}
-			SelectObject(dc, bitmap);
-			BitBlt(dc, 0, 0, width, height, screen, left, top, SRCCOPY);
-			ReleaseDC(0, screen);
-			Some((dc, bitmap))
-		};
-		let (dc, bitmap) = prepared?;
-		StillWindow::create(self.screen, dc, bitmap)
 	}
 
 	fn load_wallpapers(&mut self, enabled: bool) {
@@ -1212,6 +1084,8 @@ impl App {
 			target: None,
 			fade_in,
 			slide: !fade_in,
+			strip_from: 0.0,
+			taskbar_from: self.taskbar_height(),
 		});
 		self.scene_rev = self.scene_rev.wrapping_add(1);
 		self.invalidate();
@@ -1286,7 +1160,6 @@ impl App {
 		self.hover_mini = None;
 		self.hover_card = None;
 		self.taskbar = None;
-		self.drop_dive_card();
 		// Hide before switching so the shell's own desktop transition is the
 		// only animation the user sees.
 		unsafe {
@@ -1316,6 +1189,8 @@ impl App {
 			target,
 			fade_in: false,
 			slide: true,
+			strip_from: self.strip_dx,
+			taskbar_from: self.taskbar_dy,
 		});
 		debug_log(&format!(
 			"exit towards chosen={chosen:?} target={:?}",
@@ -1330,24 +1205,19 @@ impl App {
 			"complete_exit target={:?}",
 			target.map(|t| t.hwnd)
 		));
-		self.quit = true;
+		self.finish_overlay(target);
+	}
 
+	/// Put the overlay away and reveal `target`, the same way for every
+	/// animation that ends on a desktop.
+	fn finish_overlay(&mut self, target: Option<Activate>) {
+		self.quit = true;
 		// Focus before hiding: our process is still the foreground process, so
 		// the foreground lock allows the switch.
 		self.activate_target(target);
 		self.taskbar = None;
-		self.drop_dive_card();
 		unsafe {
 			ShowWindow(self.hwnd, SW_HIDE);
-		}
-	}
-
-	/// Destroy the dive card's still. It is a full-screen window behind the
-	/// overlay, so it has to be gone before the overlay is hidden.
-	fn drop_dive_card(&mut self) {
-		self.dive_card = None;
-		if let Some(h) = self.dive_card_thumb.take() {
-			thumbs::unregister(h);
 		}
 	}
 
@@ -1466,19 +1336,18 @@ impl App {
 		};
 
 		if anim.slide {
-			let travel = self.strip.w() + STRIP_SLIDE_EXTRA;
 			match anim.kind {
 				Kind::Intro => {
+					let travel = self.strip.w() + STRIP_SLIDE_EXTRA;
 					self.strip_dx = -travel * (1.0 - e);
 					self.taskbar_dy = self.taskbar_height() * e;
+					self.sync_mini_offset();
+					self.apply_taskbar();
 				}
 				Kind::Exit => {
-					self.strip_dx = -travel * e;
-					self.taskbar_dy = self.taskbar_height() * (1.0 - e);
+					self.slide_out(anim.strip_from, anim.taskbar_from, e);
 				}
 			}
-			self.sync_mini_offset();
-			self.apply_taskbar();
 		}
 
 		let (ox, oy) = (self.screen.left, self.screen.top);
@@ -1525,17 +1394,29 @@ impl App {
 			(elapsed / dive.dur).clamp(0.0, 1.0)
 		};
 		let e = ease_in_out(t);
-		dive.card = Rect::lerp(dive.card_from, dive.card_to, e);
 
+		// The same closing choreography as a plain exit: the strip slides away
+		// and the taskbar comes back to its real place.
+		self.slide_out(dive.strip_from, dive.taskbar_from, e);
+
+		// The current desktop's windows leave as one sheet.
+		let (ox, oy) = (self.screen.left, self.screen.top);
+		for (i, th) in self.thumbs.iter_mut().enumerate() {
+			let (Some(from), Some(to)) = (dive.leave_from.get(i), dive.leave_to.get(i)) else {
+				continue;
+			};
+			th.cur = Rect::lerp(*from, *to, e);
+			if let Some(h) = th.dwm {
+				thumbs::apply(h, th.cur.translate(-ox, -oy), 255);
+			}
+		}
+
+		// The clicked desktop's windows fly out of the miniature.
 		let mut cur = Vec::with_capacity(dive.from.len());
 		for i in 0..dive.from.len() {
 			cur.push(Rect::lerp(dive.from[i], dive.to[i], e));
 		}
 		dive.cur = cur;
-
-		if let Some(h) = dive.card_thumb {
-			thumbs::apply(h, self.to_client(dive.card), 255);
-		}
 		for (i, handle) in dive.flight.iter().enumerate() {
 			if let (Some(h), Some(rect)) = (handle, dive.cur.get(i)) {
 				thumbs::apply(*h, self.to_client(*rect), 255);
@@ -1552,17 +1433,10 @@ impl App {
 
 	fn finish_dive(&mut self, dive: Dive) {
 		debug_log("dive complete");
-		self.quit = true;
 		// The instant switch cloaks the overlay exactly when the thumbnails sit
-		// on their real windows, so the desktop appears already in place.
-		self.activate_target(Some(dive.target));
-		// Dropping the dive unregisters the flight and card thumbnails.
-		self.dive = None;
-		self.taskbar = None;
-		self.drop_dive_card();
-		unsafe {
-			ShowWindow(self.hwnd, SW_HIDE);
-		}
+		// on their real windows, so the desktop appears already in place. The
+		// flight copies stay registered until the overlay is hidden.
+		self.finish_overlay(Some(dive.target));
 	}
 
 	fn scene_key(&self, width: i32, height: i32) -> SceneKey {
@@ -1572,6 +1446,7 @@ impl App {
 			view: self.view,
 			current: self.desktops.current,
 			exiting: self.exit_started(),
+			diving: self.dive.is_some(),
 			rev: self.scene_rev,
 		}
 	}
@@ -1628,7 +1503,7 @@ impl App {
 			c.fill(self.screen, THEME.bg);
 		}
 		self.draw_wallpaper(c, self.view, self.screen);
-		if !self.exit_started() {
+		if !self.exit_started() && self.dive.is_none() {
 			self.paint_header(c);
 			if self.thumbs.is_empty() {
 				self.paint_empty(c);
@@ -1711,30 +1586,9 @@ impl App {
 			}
 		}
 
-		let taskbar_at = self.taskbar.as_ref().map(|_| {
-			self.thumbs
-				. iter()
-				.enumerate()
-				.filter(|(i, t)| Some(*i) != front && !self.taskbar_above.contains(&t.win.hwnd))
-				.count()
-		});
-
-		let mut sequence: Vec<Option<usize>> = Vec::with_capacity(self.thumbs.len() + 1);
-		for i in 0..self.thumbs.len() {
-			if Some(i) == front {
-				continue;
-			}
-			if Some(sequence.len()) == taskbar_at {
-				sequence.push(None);
-			}
-			sequence.push(Some(i));
-		}
-		if taskbar_at.is_some() && !sequence.iter().any(|item| item.is_none()) {
-			sequence.push(None);
-		}
-		if let Some(i) = front {
-			sequence.push(Some(i));
-		}
+		let hwnds: Vec<HWND> = self.thumbs.iter().map(|t| t.win.hwnd).collect();
+		let sequence = stack_order(&hwnds, front, &self.taskbar_above, self.taskbar.is_some());
+		let taskbar_at = sequence.iter().position(|slot| slot.is_none());
 
 		for item in sequence {
 			match item {
@@ -1801,6 +1655,17 @@ impl App {
 			self.to_client(tb.rect.translate(0.0, self.taskbar_dy)),
 			255,
 		);
+	}
+
+	/// The closing choreography: the strip slides away, the taskbar returns to
+	/// its real place and the miniature thumbnails follow the strip. Shared by
+	/// the plain exit and the dive.
+	fn slide_out(&mut self, strip_from: f64, taskbar_from: f64, e: f64) {
+		let travel = self.strip.w() + STRIP_SLIDE_EXTRA;
+		self.strip_dx = strip_from + (-travel - strip_from) * e;
+		self.taskbar_dy = taskbar_from * (1.0 - e);
+		self.sync_mini_offset();
+		self.apply_taskbar();
 	}
 
 	/// Keep the miniature thumbnails glued to the sliding strip.
@@ -2561,6 +2426,43 @@ unsafe extern "system" fn taskbar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
 	}
 }
 
+
+/// Registration order for a group of window thumbnails: bottom-most first, so
+/// the compositor stacks them the way the windows really are. The taskbar is
+/// inserted after the windows that sit below it, and `front` (the thumbnail
+/// that is being raised above the rest) is registered last.
+fn stack_order(
+	hwnds: &[HWND],
+	front: Option<usize>,
+	above_taskbar: &[HWND],
+	with_taskbar: bool,
+) -> Vec<Option<usize>> {
+	let taskbar_at = with_taskbar.then(|| {
+		hwnds
+		. iter()
+		. enumerate()
+		. filter(|(i, hwnd)| Some(*i) != front && !above_taskbar.contains(hwnd))
+		. count()
+	});
+
+	let mut sequence: Vec<Option<usize>> = Vec::with_capacity(hwnds.len() + 1);
+	for i in 0..hwnds.len() {
+		if Some(i) == front {
+			continue;
+		}
+		if Some(sequence.len()) == taskbar_at {
+			sequence.push(None);
+		}
+		sequence.push(Some(i));
+	}
+	if taskbar_at.is_some() && !sequence.iter().any(|slot| slot.is_none()) {
+		sequence.push(None);
+	}
+	if let Some(i) = front {
+		sequence.push(Some(i));
+	}
+	sequence
+}
 
 /// Top-level windows in z-order, top-most first.
 fn z_order() -> Vec<HWND> {

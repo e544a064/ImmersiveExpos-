@@ -34,19 +34,6 @@ pub fn apply(handle: HTHUMBNAIL, rect: Rect, opacity: u8) {
 	}
 }
 
-/// Hide a thumbnail without unregistering it (keeps its registration order,
-/// which decides the stacking inside the destination window).
-pub fn hide(handle: HTHUMBNAIL) {
-	let props = DWM_THUMBNAIL_PROPERTIES {
-		dwFlags: DWM_TNP_VISIBLE,
-		fVisible: 0,
-		..Default::default()
-	};
-	unsafe {
-		DwmUpdateThumbnailProperties(handle, &props);
-	}
-}
-
 pub fn unregister(handle: HTHUMBNAIL) {
 	unsafe {
 		DwmUnregisterThumbnail(handle);
