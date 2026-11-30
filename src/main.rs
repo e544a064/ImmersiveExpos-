@@ -154,7 +154,7 @@ fn print_help() {
 		 A spatial task switcher with a hot corner and a tray icon.\n\n\
 		 USAGE:\n	ImmersiveExposé [OPTIONS]\n\n\
 		 By default the program stays in the notification area and opens the\n\
-		 overlay when the pointer rests in the top-left corner of a screen.\n\n\
+		 overlay on every monitor when the pointer rests in the top-left corner of a screen.\n\n\
 		 OPTIONS:\n\
 		 \x20   -l, --list			print desktops and windows, then exit\n\
 		 \x20   -d, --desktop <N>	 open showing desktop N (1 based)\n\

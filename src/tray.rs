@@ -3,7 +3,7 @@
 //!
 //! The process stays alive in the notification area. A short timer watches the
 //! corner while the pointer is visible and no button is held; when the pointer
-//! dwells there the overlay is opened on the monitor that was hit. The tray
+//! dwells there the overlay is opened on every monitor. The tray
 //! menu can open it manually, pause corner detection or exit.
 
 use core::ffi::c_void;

@@ -278,14 +278,26 @@ struct Anim {
 	kind: Kind,
 	/// Index of the raised thumbnail, when one of the main thumbnails was hit.
 	chosen: Option<usize>,
-	/// Window to activate when the exit animation finishes.
-	target: Option<Activate>,
 	fade_in: bool,
 	/// Slide the strip and the taskbar snapshot with this animation (only for
 	/// opening the overlay and closing it, not for view switches).
 	slide: bool,
 	strip_from: f64,
 	taskbar_from: f64,
+	/// Eased progress 0..1; 1 means the animation has landed.
+	progress: f64,
+}
+
+/// What an overlay's input asks the whole session to do.
+enum Request {
+	/// Close every overlay, flying the thumbnails back; `chosen` is the
+	/// thumbnail of this overlay to raise (and focus when the close finishes).
+	Exit { chosen: Option<usize> },
+	/// Dive into the desktop of a window clicked inside one of this overlay's
+	/// miniatures.
+	Dive { mini: usize, win: WinInfo },
+	/// Show another desktop on every overlay.
+	View(usize),
 }
 
 /// The "dive into a desktop" transition used when a window is clicked inside a
@@ -312,7 +324,8 @@ struct Dive {
 	/// opening animation does not make them jump.
 	strip_from: f64,
 	taskbar_from: f64,
-	target: Activate,
+	/// Eased progress 0..1; 1 means the animation has landed.
+	progress: f64,
 }
 
 impl Drop for Dive {
@@ -346,7 +359,12 @@ pub struct App {
 	hover_thumb: Option<usize>,
 	hover_mini: Option<(usize, usize)>,
 	hover_card: Option<usize>,
-	quit: bool,
+	/// A global action requested by this overlay's input, picked up by the
+	/// session after the message is dispatched.
+	request: Option<Request>,
+	/// Set by a mouse move so the session can clear the other overlays' hover
+	/// state (all monitors are covered by their own overlay).
+	got_mouse_move: bool,
 	duration_ms: f64,
 	gap: f64,
 	wallpapers: Vec<Rc<Wallpaper>>,
@@ -370,29 +388,382 @@ pub struct App {
 	mini_dx: f64,
 }
 
+/// One overlay per monitor: the session owns them all and turns the input of
+/// any single overlay into an action on every monitor at once.
+struct Session {
+	apps: Vec<App>,
+	/// A close animation in flight; when it lands, the source app reveals the
+	/// target and every overlay hides.
+	close: Option<Close>,
+	quit: bool,
+}
+
+struct Close {
+	source: usize,
+	target: Option<Activate>,
+	end_at: Instant,
+}
+
+impl Session {
+	fn animating(&self) -> bool {
+		self.close.is_some() || self.apps.iter().any(|a| a.animating())
+	}
+
+	fn is_overlay(&self, hwnd: HWND) -> bool {
+		self.apps.iter().any(|a| a.hwnd == hwnd)
+	}
+
+	fn take_request(&mut self) {
+		// All monitors are covered, so moving the pointer onto another overlay
+		// must clear the highlights the previous one still has.
+		if let Some(i) = self.apps.iter().position(|a| a.got_mouse_move) {
+			for (j, app) in self.apps.iter_mut().enumerate() {
+				app.got_mouse_move = false;
+				if j != i {
+					app.clear_hover();
+				}
+			}
+		}
+
+		let request = (
+			self
+			. apps
+			. iter_mut()
+			. enumerate()
+			. find_map(|(i, app)| app.request.take().map(|r| (i, r)))
+		);
+		if let Some((source, request)) = request {
+			self.handle(source, request);
+		}
+	}
+
+	fn handle(&mut self, source: usize, request: Request) {
+		match request {
+			Request::View(view) => self.show_view(view),
+			Request::Exit { chosen } => {
+				let target = self.apps[source].target_of(chosen);
+				self.begin_close(source, chosen, target, 0.85);
+			}
+			Request::Dive { mini, win } => self.dive(source, mini, win),
+		}
+	}
+
+	fn show_view(&mut self, view: usize) {
+		if self.close.is_some() {
+			return;
+		}
+		if self.apps.iter().any(|a| a.exit_started() || a.dive.is_some()) {
+			return;
+		}
+		let Some(first) = self.apps.first() else {
+			return;
+		};
+		if view >= first.desktops.list.len() || first.view == view {
+			return;
+		}
+		let start = Instant::now();
+		for app in &mut self.apps {
+			app.show_view(view, start);
+		}
+	}
+
+	fn dive(&mut self, source: usize, mini: usize, win: WinInfo) {
+		if self.close.is_some() {
+			return;
+		}
+		let target = Activate {
+			hwnd: win.hwnd,
+			desktop: win.desktop,
+			iconic: win.iconic,
+		};
+		let dur = (self.apps[source].duration_ms * 1.05 / 1000.0).max(0.16);
+		let start = Instant::now();
+		if let Some(up) = self.apps[source].begin_dive(mini, &win, start, dur) {
+			for (i, app) in self.apps.iter_mut().enumerate() {
+				if i != source {
+					app.start_leave(start, dur, up);
+				}
+			}
+			self.close = Some(Close {
+				source,
+				target: Some(target),
+				end_at: start + Duration::from_secs_f64(dur),
+			});
+			return;
+		}
+		let chosen = (
+			self.apps[source]
+			. thumbs
+			. iter()
+			. position(|t| t.win.hwnd == win.hwnd)
+		);
+		self.begin_close(source, chosen, Some(target), 0.6);
+	}
+
+	fn begin_close(
+		&mut self,
+		source: usize,
+		chosen: Option<usize>,
+		target: Option<Activate>,
+		factor: f64,
+	) {
+		if self.close.is_some() {
+			return;
+		}
+		if !self.apps[source].can_animate_exit(target) {
+			self.finish_now(source, target);
+			return;
+		}
+		let dur = (self.apps[source].duration_ms * factor / 1000.0).max(0.14);
+		let start = Instant::now();
+		for (i, app) in self.apps.iter_mut().enumerate() {
+			app.start_exit(if i == source { chosen } else { None }, start, dur);
+		}
+		debug_log(&format!(
+			"close on {} overlay(s), chosen={chosen:?}",
+			self.apps.len()
+		));
+		self.close = Some(Close {
+			source,
+			target,
+			end_at: start + Duration::from_secs_f64(dur),
+		});
+	}
+
+	/// Hide before switching, so the shell's own desktop transition is the
+	/// only animation the user sees.
+	fn finish_now(&mut self, source: usize, target: Option<Activate>) {
+		debug_log("dismiss immediately");
+		for app in &mut self.apps {
+			app.hide();
+		}
+		if let Some(app) = self.apps.get_mut(source) {
+			app.activate_target(target);
+		}
+		self.quit = true;
+	}
+
+	/// Focus before hiding: our process is still the foreground process, so
+	/// the foreground lock allows the switch.
+	fn finish(&mut self) {
+		let Some(close) = self.close.take() else {
+			return;
+		};
+		debug_log("close complete");
+		if let Some(app) = self.apps.get_mut(close.source) {
+			app.activate_target(close.target);
+		}
+		for app in &mut self.apps {
+			app.hide();
+		}
+		self.quit = true;
+	}
+
+	fn message_loop(&mut self) -> i32 {
+		let mut msg = MSG::default();
+		loop {
+			if self.quit {
+				return 0;
+			}
+			if self.animating() {
+				loop {
+					let more = unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) };
+					if more == 0 {
+						break;
+					}
+					if msg.message == WM_QUIT {
+						return msg.wParam as i32;
+					}
+					if msg.message == WM_PAINT && self.is_overlay(msg.hwnd) {
+						// The newest frame is painted by UpdateWindow below;
+						// painting here too would double the per-frame cost.
+						unsafe {
+							ValidateRect(msg.hwnd, core::ptr::null());
+						}
+						continue;
+					}
+					unsafe {
+						TranslateMessage(&msg);
+						DispatchMessageW(&msg);
+					}
+					self.take_request();
+					if self.quit {
+						return 0;
+					}
+				}
+				let now = Instant::now();
+				// Messages raised synchronously by the calls inside `tick`
+				// (ShowWindow, SetCursor, ...) must not re-enter the app state.
+				{
+					let prev = IN_WNDPROC.swap(true, Ordering::Relaxed);
+					for app in &mut self.apps {
+						app.tick(now);
+					}
+					IN_WNDPROC.store(prev, Ordering::Relaxed);
+				}
+				for app in &self.apps {
+					unsafe {
+						UpdateWindow(app.hwnd);
+					}
+				}
+				unsafe {
+					GdiFlush();
+					DwmFlush();
+				}
+				let due = self.close.as_ref().is_some_and(|c| now >= c.end_at);
+				if due {
+					self.finish();
+					return 0;
+				}
+			} else {
+				let r = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
+				if r == 0 || r == -1 {
+					return 0;
+				}
+				unsafe {
+					TranslateMessage(&msg);
+					DispatchMessageW(&msg);
+				}
+				self.take_request();
+			}
+		}
+	}
+}
+
+/// Every monitor, as screen rectangles.
+fn monitor_rects() -> Vec<Rect> {
+	unsafe extern "system" fn visit(
+		mon: HMONITOR,
+		_dc: HDC,
+		_clip: *mut RECT,
+		data: LPARAM,
+	) -> BOOL {
+		let list = &mut *(data as *mut Vec<Rect>);
+		let mut mi = MONITORINFO {
+			cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+			..Default::default()
+		};
+		if GetMonitorInfoW(mon, &mut mi) != 0 {
+			list.push(Rect::new(
+				mi.rcMonitor.left as f64,
+				mi.rcMonitor.top as f64,
+				mi.rcMonitor.right as f64,
+				mi.rcMonitor.bottom as f64,
+			));
+		}
+		1
+	}
+
+	let mut list = Vec::new();
+	unsafe {
+		EnumDisplayMonitors(
+			0,
+			core::ptr::null(),
+			visit,
+			&mut list as *mut Vec<Rect> as LPARAM,
+		);
+	}
+	if list.is_empty() {
+		// Fall back to the monitor under the cursor, as a single-monitor build
+		// would have used.
+		let mut pt = POINT::default();
+		let mon = if unsafe { GetCursorPos(&mut pt) } != 0 {
+			unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }
+		} else {
+			0
+		};
+		let mut mi = MONITORINFO {
+			cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+			..Default::default()
+		};
+		if mon != 0 && unsafe { GetMonitorInfoW(mon, &mut mi) } != 0 {
+			list.push(Rect::new(
+				mi.rcMonitor.left as f64,
+				mi.rcMonitor.top as f64,
+				mi.rcMonitor.right as f64,
+				mi.rcMonitor.bottom as f64,
+			));
+		}
+	}
+	list
+}
+
+fn monitor_under_cursor(monitors: &[Rect]) -> usize {
+	let mut pt = POINT::default();
+	if unsafe { GetCursorPos(&mut pt) } == 0 {
+		return 0;
+	}
+	let (x, y) = (pt.x as f64, pt.y as f64);
+	monitors.iter().position(|m| m.contains(x, y)).unwrap_or(0)
+}
+
+/// The monitor a window belongs to: the one it overlaps most. Windows that are
+/// completely off every monitor go to the nearest one by centre.
+fn monitor_of(monitors: &[Rect], rect: Rect) -> usize {
+	let mut best = 0;
+	let mut best_area = 0.0;
+	for (i, monitor) in monitors.iter().enumerate() {
+		let area = monitor.intersection(&rect).area();
+		if area > best_area {
+			best_area = area;
+			best = i;
+		}
+	}
+	if best_area > 1.0 {
+		return best;
+	}
+	let (cx, cy) = rect.center();
+	let mut best_dist = f64::INFINITY;
+	for (i, monitor) in monitors.iter().enumerate() {
+		let (mx, my) = monitor.center();
+		let dist = (mx - cx).powi(2) + (my - cy).powi(2);
+		if dist < best_dist {
+			best_dist = dist;
+			best = i;
+		}
+	}
+	best
+}
+
 pub fn run(settings: Settings) -> Result<(), String> {
 	unsafe {
 		SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	}
 
-	let mut pt = POINT::default();
-	unsafe {
-		GetCursorPos(&mut pt);
+	let monitors = monitor_rects();
+	if monitors.is_empty() {
+		return Err("could not enumerate the monitors".into());
 	}
-	let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
-	let mut mi = MONITORINFO {
-		cbSize: core::mem::size_of::<MONITORINFO>() as u32,
-		..Default::default()
-	};
-	if mon == 0 || unsafe { GetMonitorInfoW(mon, &mut mi) } == 0 {
-		return Err("could not query the monitor under the cursor".into());
-	}
-	let screen = Rect::new(
-		mi.rcMonitor.left as f64,
-		mi.rcMonitor.top as f64,
-		mi.rcMonitor.right as f64,
-		mi.rcMonitor.bottom as f64,
+	let focus = monitor_under_cursor(&monitors);
+	debug_log(&format!(
+		"monitors: {}",
+		monitors
+		. iter()
+		. map(|m| format!(
+			"{:.0}x{:.0} at {:.0},{:.0}",
+			m.w(),
+			m.h(),
+			m.left,
+			m.top
+		))
+		. collect::<Vec<_>>()
+		. join(", ")
+	));
+
+	// One scan for every monitor; each overlay only gets the windows that sit
+	// on its own screen.
+	let desktops = Desktops::load();
+	let pid = unsafe { GetCurrentProcessId() };
+	let scan = topwin::scan(&desktops, pid, unsafe { GetConsoleWindow() });
+	let view = (
+		settings.start_view.unwrap_or(desktops.current)
+		. min(desktops.list.len().saturating_sub(1))
 	);
+	let mut buckets: Vec<Vec<WinInfo>> = (0..monitors.len()).map(|_| Vec::new()).collect();
+	for win in scan.windows {
+		let monitor = monitor_of(&monitors, win.rect);
+		buckets[monitor].push(win);
+	}
 
 	let instance = unsafe { GetModuleHandleW(core::ptr::null()) };
 	let class_name = wide("ImmersiveExposeOverlay");
@@ -413,73 +784,123 @@ pub fn run(settings: Settings) -> Result<(), String> {
 		return Err("RegisterClassExW failed".into());
 	}
 
-	let hwnd = unsafe {
-		CreateWindowExW(
-			WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-			class_name.as_ptr(),
-			window_name.as_ptr(),
-			WS_POPUP,
-			screen.left as i32,
-			screen.top as i32,
-			screen.w() as i32,
-			screen.h() as i32,
-			0,
-			0,
-			instance,
-			core::ptr::null_mut(),
-		)
-	};
-	if hwnd == 0 {
-		return Err("CreateWindowExW failed".into());
-	}
-
-	let mut dpi = unsafe { GetDpiForWindow(hwnd) } as f64;
-	if dpi < 48.0 {
-		dpi = 96.0;
-	}
-
 	let gdiplus = crate::wallpaper::Gdiplus::start();
-	let mut app = Box::new(App::new(
-		hwnd,
-		screen,
-		dpi,
-		&settings,
-		gdiplus.is_some(),
-	));
-	unsafe {
-		SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *app as *mut App as isize);
-		// Put the first frame on the window's surface before it is visible, and
-		// paint again once it is, so the very first composited frame already has
-		// the artwork (wallpaper included).
-		InvalidateRect(hwnd, core::ptr::null(), 0);
-		UpdateWindow(hwnd);
-		ShowWindow(hwnd, SW_SHOW);
-		SetWindowPos(
+	let mut apps: Vec<App> = Vec::with_capacity(monitors.len());
+	let mut hwnds: Vec<HWND> = Vec::with_capacity(monitors.len());
+	for (i, screen) in monitors.iter().enumerate() {
+		let hwnd = unsafe {
+			CreateWindowExW(
+				WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+				class_name.as_ptr(),
+				window_name.as_ptr(),
+				WS_POPUP,
+				screen.left as i32,
+				screen.top as i32,
+				screen.w() as i32,
+				screen.h() as i32,
+				0,
+				0,
+				instance,
+				core::ptr::null_mut(),
+			)
+		};
+		if hwnd == 0 {
+			for h in &hwnds {
+				unsafe {
+					DestroyWindow(*h);
+				}
+			}
+			return Err("CreateWindowExW failed".into());
+		}
+		hwnds.push(hwnd);
+
+		let mut dpi = unsafe { GetDpiForWindow(hwnd) } as f64;
+		if dpi < 48.0 {
+			dpi = 96.0;
+		}
+		let windows = core::mem::take(&mut buckets[i]);
+		apps.push(App::new(
 			hwnd,
-			HWND_TOPMOST,
-			0,
-			0,
-			0,
-			0,
-			SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
-		);
-		force_foreground(hwnd);
-		// Paint the first frame now that the window is visible.
-		InvalidateRect(hwnd, core::ptr::null(), 0);
-		UpdateWindow(hwnd);
+			*screen,
+			dpi,
+			&settings,
+			gdiplus.is_some(),
+			windows,
+			view,
+		));
+	}
+
+	// The vector is complete now, so the window procedures can point at the
+	// apps: nothing moves them after this.
+	for app in &apps {
+		unsafe {
+			SetWindowLongPtrW(app.hwnd, GWLP_USERDATA, app as *const App as isize);
+			// Put the first frame on the window's surface before any overlay
+			// is visible.
+			InvalidateRect(app.hwnd, core::ptr::null(), 0);
+			UpdateWindow(app.hwnd);
+		}
+	}
+
+	for app in &apps {
+		unsafe {
+			ShowWindow(app.hwnd, SW_SHOW);
+			SetWindowPos(
+				app.hwnd,
+				HWND_TOPMOST,
+				0,
+				0,
+				0,
+				0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE,
+			);
+		}
+	}
+	// Keyboard input has to land on one of the overlays; use the one under the
+	// pointer, which is also the one the hot corner came from.
+	if let Some(app) = apps.get(focus) {
+		unsafe {
+			force_foreground(app.hwnd);
+		}
+	}
+	// Paint the first frame now that the windows are visible, so the very first
+	// composited frame already has the artwork (wallpaper included).
+	for app in &apps {
+		unsafe {
+			InvalidateRect(app.hwnd, core::ptr::null(), 0);
+			UpdateWindow(app.hwnd);
+		}
+	}
+	unsafe {
 		GdiFlush();
 		DwmFlush();
 	}
 
-	let code = App::message_loop(&mut *app as *mut App);
-
-	unsafe {
-		SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+	// Every monitor starts the intro on the same instant, now that all of them
+	// are painted and visible.
+	let start = Instant::now() + Duration::from_millis(settings.hold_ms as u64);
+	for app in &mut apps {
+		app.sync_anim_start(start);
 	}
-	drop(app);
-	unsafe {
-		if IsWindow(hwnd) != 0 {
-			DestroyWindow(hwnd);
+
+	let mut session = Session {
+		apps,
+		close: None,
+		quit: false,
+	};
+	let code = session.message_loop();
+
+	for app in &session.apps {
+		unsafe {
+			SetWindowLongPtrW(app.hwnd, GWLP_USERDATA, 0);
+		}
+	}
+	session.apps.clear();
+	for hwnd in hwnds {
+		unsafe {
+			if IsWindow(hwnd) != 0 {
+				DestroyWindow(hwnd);
+			}
 		}
 	}
 	if code == 0 {
@@ -496,20 +917,16 @@ impl App {
 		dpi: f64,
 		settings: &Settings,
 		can_load_wallpaper: bool,
+		windows: Vec<WinInfo>,
+		view: usize,
 	) -> App {
 		let geo = geometry(screen, dpi, settings.strip_w);
 		let (strip, container) = (geo.strip, geo.container);
 
 		let desktops = Desktops::load();
-		let pid = unsafe { GetCurrentProcessId() };
-		let scan = topwin::scan(&desktops, pid, unsafe { GetConsoleWindow() });
-		let view = (
-			settings
-			. start_view
-			. unwrap_or(desktops.current)
-			. min(desktops.list.len().saturating_sub(1))
-		);
-
+		// The session picked one view for all monitors; clamp it in case the
+		// desktop list changed between its scan and this load.
+		let view = view.min(desktops.list.len().saturating_sub(1));
 		let desktop_count = desktops.list.len();
 		let mut app = App {
 			hwnd,
@@ -519,7 +936,7 @@ impl App {
 			container,
 			fonts: Fonts::create(dpi),
 			desktops,
-			all: scan.windows,
+			all: windows,
 			view,
 			thumbs: Vec::new(),
 			minis: Vec::new(),
@@ -528,7 +945,8 @@ impl App {
 			hover_thumb: None,
 			hover_mini: None,
 			hover_card: None,
-			quit: false,
+			request: None,
+			got_mouse_move: false,
 			duration_ms: settings.duration_ms.max(60.0),
 			gap: settings.gap * dpi / 96.0,
 			wallpapers: Vec::new(),
@@ -751,15 +1169,6 @@ impl App {
 		}
 	}
 
-	fn hide_minis(&mut self) {
-		for m in &mut self.minis {
-			m.thumbs.clear();
-		}
-		self.scene_rev = self.scene_rev.wrapping_add(1);
-		self.hover_mini = None;
-		self.hover_card = None;
-	}
-
 	/// (desktop index, window index inside that desktop) when the point is over
 	/// a window inside a preview card; `None` for the window when only the card
 	/// or its label was hit.
@@ -784,46 +1193,31 @@ impl App {
 		None
 	}
 
-	/// Clicking a window in a miniature jumps straight to that window, even if
-	/// it lives on another virtual desktop.
-	fn activate_window(&mut self, win: &WinInfo) {
-		if self.exit_started() {
-			return;
-		}
-		let target = Activate {
-			hwnd: win.hwnd,
-			desktop: win.desktop,
-			iconic: win.iconic,
-		};
-
-		let chosen = self.thumbs.iter().position(|t| t.win.hwnd == win.hwnd);
-		if !self.can_animate_exit(Some(target)) {
-			self.finish_now(Some(target));
-			return;
-		}
-		self.start_exit(chosen, Some(target), 0.6);
-	}
-
-	/// Start the dive into another desktop for a window clicked inside one of its
-	/// miniatures. Returns false when the transition does not apply (the window
-	/// is already on the current desktop, or the switch cannot be instant), in
-	/// which case the caller falls back to the ordinary activation path.
-	fn begin_dive(&mut self, mini_index: usize, win: &WinInfo) -> bool {
+	/// Start the dive into another desktop for a window clicked inside one of
+	/// this overlay's miniatures. Returns the direction the current windows
+	/// leave in (true = towards the top) when the transition applies, or `None`
+	/// when it does not (the window is already on the current desktop, or the
+	/// switch cannot be instant).
+	fn begin_dive(
+		&mut self,
+		mini_index: usize,
+		win: &WinInfo,
+		start: Instant,
+		dur: f64,
+	) -> Option<bool> {
 		if self.dive.is_some() || self.exit_started() {
-			return false;
+			return None;
 		}
 		self.desktops.refresh_current();
 		let needs_switch = win.desktop.is_some_and(|d| d != self.desktops.current);
 		if !needs_switch || !self.desktops.has_instant_switch() {
-			return false;
+			return None;
 		}
 
 		let (desktop, clicked, from, to, windows) = {
-			let Some(mini) = self.minis.get(mini_index) else {
-				return false;
-			};
+			let mini = self.minis.get(mini_index)?;
 			if mini.thumbs.is_empty() {
-				return false;
+				return None;
 			}
 			// The strip may still be sliding in; start the copies where the
 			// miniature is right now.
@@ -895,7 +1289,8 @@ impl App {
 
 		// The current desktop leaves towards the top when the target is later in
 		// the list and towards the bottom when it is earlier, like a page turn.
-		let travel = if desktop > self.desktops.current {
+		let up = desktop > self.desktops.current;
+		let travel = if up {
 			-1.0
 		} else {
 			1.0
@@ -906,10 +1301,9 @@ impl App {
 			. map(|r| r.translate(0.0, travel))
 			. collect();
 
-		let taskbar_from = self.taskbar_dy;
 		self.dive = Some(Dive {
-			start_at: Instant::now(),
-			dur: (self.duration_ms * 1.05 / 1000.0).max(0.16),
+			start_at: start,
+			dur,
 			desktop,
 			leave_from,
 			leave_to,
@@ -918,12 +1312,8 @@ impl App {
 			to,
 			flight,
 			strip_from: self.strip_dx,
-			taskbar_from,
-			target: Activate {
-				hwnd: win.hwnd,
-				desktop: win.desktop,
-				iconic: win.iconic,
-			},
+			taskbar_from: self.taskbar_dy,
+			progress: 0.0,
 		});
 		debug_log(&format!(
 			"dive into desktop {desktop} for hwnd {:#X}",
@@ -931,9 +1321,8 @@ impl App {
 		));
 		self.update_cursor();
 		self.invalidate();
-		true
+		Some(up)
 	}
-
 	fn load_wallpapers(&mut self, enabled: bool) {
 		if !enabled {
 			return;
@@ -1081,50 +1470,39 @@ impl App {
 			to,
 			kind: Kind::Intro,
 			chosen: None,
-			target: None,
 			fade_in,
 			slide: !fade_in,
 			strip_from: 0.0,
 			taskbar_from: self.taskbar_height(),
+			progress: 0.0,
 		});
 		self.scene_rev = self.scene_rev.wrapping_add(1);
 		self.invalidate();
 	}
 
-	fn set_view(&mut self, idx: usize) {
-		if idx == self.view || idx >= self.desktops.list.len() || self.exit_started() {
+	/// Switch to another desktop and fade the new layout in, starting at the
+	/// session's shared instant so every monitor changes together.
+	fn show_view(&mut self, idx: usize, start: Instant) {
+		if idx >= self.desktops.list.len() {
 			return;
 		}
 		self.view = idx;
 		self.rebuild_view(true, 0.0);
+		self.sync_anim_start(start);
+	}
+
+	/// Make the running intro/fade start at the session's shared instant.
+	fn sync_anim_start(&mut self, at: Instant) {
+		if let Some(anim) = &mut self.anim {
+			anim.start_at = at;
+		}
+		if let Some(dive) = &mut self.dive {
+			dive.start_at = at;
+		}
 	}
 
 	fn exit_started(&self) -> bool {
 		matches!(self.anim.as_ref().map(|a| a.kind), Some(Kind::Exit))
-	}
-
-	fn begin_exit(&mut self, chosen: Option<usize>) {
-		if self.exit_started() || self.dive.is_some() {
-			return;
-		}
-		let mut chosen = chosen;
-		let mut target = None;
-		if let Some(i) = chosen {
-			if let Some(t) = self.thumbs.get(i) {
-				target = Some(Activate {
-					hwnd: t.win.hwnd,
-					desktop: t.win.desktop,
-					iconic: t.win.iconic,
-				});
-			} else {
-				chosen = None;
-			}
-		}
-		if !self.can_animate_exit(target) {
-			self.finish_now(target);
-			return;
-		}
-		self.start_exit(chosen, target, 0.85);
 	}
 
 	/// The reverse animation only makes sense when the desktop that will be
@@ -1151,27 +1529,14 @@ impl App {
 
 	/// Dismiss immediately, hide first, then switch/focus. Used when a
 	/// different desktop has to be revealed.
-	fn finish_now(&mut self, target: Option<Activate>) {
-		debug_log("dismiss immediately");
-		self.quit = true;
-		self.anim = None;
-		self.hide_minis();
+	/// Start the reverse animation. `chosen` is the index of the thumbnail to
+	/// keep on top (if any); `target` is the window to focus when it ends.
+	/// Start the reverse animation. `chosen` is the index of the thumbnail to
+	/// keep on top (if any); the session focuses the target when it lands.
+	fn start_exit(&mut self, chosen: Option<usize>, start: Instant, dur: f64) {
 		self.hover_thumb = None;
 		self.hover_mini = None;
 		self.hover_card = None;
-		self.taskbar = None;
-		// Hide before switching so the shell's own desktop transition is the
-		// only animation the user sees.
-		unsafe {
-			ShowWindow(self.hwnd, SW_HIDE);
-		}
-		self.activate_target(target);
-	}
-
-	/// Start the reverse animation. `chosen` is the index of the thumbnail to
-	/// keep on top (if any); `target` is the window to focus when it ends.
-	fn start_exit(&mut self, chosen: Option<usize>, target: Option<Activate>, factor: f64) {
-		self.hover_thumb = None;
 
 		// Put the chosen thumbnail on top for the reverse animation, while the
 		// taskbar keeps its real place in the stack.
@@ -1180,45 +1545,21 @@ impl App {
 		let from: Vec<Rect> = self.thumbs.iter().map(|t| t.cur).collect();
 		let to: Vec<Rect> = self.thumbs.iter().map(|t| t.start).collect();
 		self.anim = Some(Anim {
-			start_at: Instant::now(),
-			dur: (self.duration_ms * factor / 1000.0).max(0.14),
+			start_at: start,
+			dur,
 			from,
 			to,
 			kind: Kind::Exit,
 			chosen,
-			target,
 			fade_in: false,
 			slide: true,
 			strip_from: self.strip_dx,
 			taskbar_from: self.taskbar_dy,
+			progress: 0.0,
 		});
-		debug_log(&format!(
-			"exit towards chosen={chosen:?} target={:?}",
-			target.map(|t| t.hwnd)
-		));
+		debug_log(&format!("exit towards chosen={chosen:?}"));
 		self.update_cursor();
 		self.invalidate();
-	}
-
-	fn complete_exit(&mut self, target: Option<Activate>) {
-		debug_log(&format!(
-			"complete_exit target={:?}",
-			target.map(|t| t.hwnd)
-		));
-		self.finish_overlay(target);
-	}
-
-	/// Put the overlay away and reveal `target`, the same way for every
-	/// animation that ends on a desktop.
-	fn finish_overlay(&mut self, target: Option<Activate>) {
-		self.quit = true;
-		// Focus before hiding: our process is still the foreground process, so
-		// the foreground lock allows the switch.
-		self.activate_target(target);
-		self.taskbar = None;
-		unsafe {
-			ShowWindow(self.hwnd, SW_HIDE);
-		}
 	}
 
 	fn activate_target(&mut self, target: Option<Activate>) {
@@ -1246,81 +1587,90 @@ impl App {
 		}
 	}
 
+	/// The window a thumbnail stands for, for the shared close path.
+	fn target_of(&self, chosen: Option<usize>) -> Option<Activate> {
+		let t = self.thumbs.get(chosen?)?;
+		Some(Activate {
+			hwnd: t.win.hwnd,
+			desktop: t.win.desktop,
+			iconic: t.win.iconic,
+		})
+	}
+
+	/// The shared half of a dive on a monitor that was not clicked: the current
+	/// windows and the strip leave, the taskbar comes back, but nothing flies.
+	fn start_leave(&mut self, start: Instant, dur: f64, up: bool) {
+		self.anim = None;
+		self.hover_thumb = None;
+		self.hover_mini = None;
+		self.hover_card = None;
+		let travel = if up {
+			-1.0
+		} else {
+			1.0
+		} * (self.screen.h() + 80.0 * self.dpi / 96.0);
+		let leave_from: Vec<Rect> = self.thumbs.iter().map(|t| t.cur).collect();
+		let leave_to: Vec<Rect> = (
+			leave_from
+			. iter()
+			. map(|r| r.translate(0.0, travel))
+			. collect()
+		);
+		self.dive = Some(Dive {
+			start_at: start,
+			dur,
+			desktop: self.view,
+			leave_from,
+			leave_to,
+			from: Vec::new(),
+			to: Vec::new(),
+			cur: Vec::new(),
+			flight: Vec::new(),
+			strip_from: self.strip_dx,
+			taskbar_from: self.taskbar_dy,
+			progress: 0.0,
+		});
+		self.invalidate();
+	}
+
+	/// True while this overlay still has frames to draw.
+	fn animating(&self) -> bool {
+		self.anim.as_ref().is_some_and(|a| a.progress < 1.0)
+			|| self.dive.as_ref().is_some_and(|d| d.progress < 1.0)
+	}
+
+	/// Take this overlay off the screen. The session calls it on every monitor
+	/// once a close animation has landed.
+	fn hide(&mut self) {
+		self.taskbar = None;
+		unsafe {
+			ShowWindow(self.hwnd, SW_HIDE);
+		}
+	}
+
+	fn clear_hover(&mut self) {
+		if self.hover_thumb.is_none() && self.hover_mini.is_none() && self.hover_card.is_none()
+		{
+			return;
+		}
+		self.hover_thumb = None;
+		self.hover_mini = None;
+		self.hover_card = None;
+		self.apply_mini_thumbs();
+		self.invalidate();
+	}
+
 	/* -------------------------------------------------------------- */
 	/* Loop															*/
 	/* -------------------------------------------------------------- */
-
-	fn message_loop(ptr: *mut App) -> i32 {
-		let mut msg = MSG::default();
-		loop {
-			if unsafe { (*ptr).quit } {
-				return 0;
-			}
-			let animating = unsafe { (*ptr).anim.is_some() || (*ptr).dive.is_some() };
-			if animating {
-				loop {
-					let more = unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) };
-					if more == 0 {
-						break;
-					}
-					if msg.message == WM_QUIT {
-						return msg.wParam as i32;
-					}
-					if msg.message == WM_PAINT && unsafe { msg.hwnd == (*ptr).hwnd } {
-						// The newest frame is painted by UpdateWindow below;
-						// painting here too would double the per-frame cost.
-						unsafe {
-							ValidateRect((*ptr).hwnd, core::ptr::null());
-						}
-						continue;
-					}
-					unsafe {
-						TranslateMessage(&msg);
-						DispatchMessageW(&msg);
-					}
-				}
-				// Messages raised synchronously by the calls inside `tick`
-				// (ShowWindow, SetCursor, ...) must not re-enter the app state.
-				let quit = {
-					let prev = IN_WNDPROC.swap(true, Ordering::Relaxed);
-					let q = unsafe {
-						(*ptr).tick(Instant::now());
-						(*ptr).quit
-					};
-					IN_WNDPROC.store(prev, Ordering::Relaxed);
-					q
-				};
-				if quit {
-					return 0;
-				}
-				unsafe {
-					UpdateWindow((*ptr).hwnd);
-					// Push the batched GDI drawing to the window surface before
-					// waiting for the next composition.
-					GdiFlush();
-					DwmFlush();
-				}
-			} else {
-				let r = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
-				if r == 0 || r == -1 {
-					return 0;
-				}
-				unsafe {
-					TranslateMessage(&msg);
-					DispatchMessageW(&msg);
-				}
-			}
-		}
-	}
 
 	fn tick(&mut self, now: Instant) {
 		if self.dive.is_some() {
 			self.tick_dive(now);
 			return;
 		}
-		let anim = match self.anim.take() {
-			Some(a) => a,
-			None => return,
+		let Some(mut anim) = self.anim.take() else {
+			return;
 		};
 		let elapsed = now.saturating_duration_since(anim.start_at).as_secs_f64();
 		let t = if anim.dur <= 0.0 {
@@ -1328,6 +1678,7 @@ impl App {
 		} else {
 			(elapsed / anim.dur).clamp(0.0, 1.0)
 		};
+		anim.progress = t;
 		let e = ease_in_out(t);
 		let fade = if anim.fade_in {
 			(t / 0.3).clamp(0.0, 1.0)
@@ -1344,9 +1695,7 @@ impl App {
 					self.sync_mini_offset();
 					self.apply_taskbar();
 				}
-				Kind::Exit => {
-					self.slide_out(anim.strip_from, anim.taskbar_from, e);
-				}
+				Kind::Exit => self.slide_out(anim.strip_from, anim.taskbar_from, e),
 			}
 		}
 
@@ -1368,18 +1717,15 @@ impl App {
 			}
 		}
 
-		if t >= 1.0 {
-			if anim.kind == Kind::Exit {
-				self.complete_exit(anim.target);
-				return;
-			}
+		if t >= 1.0 && anim.kind == Kind::Intro {
 			self.strip_dx = 0.0;
 			self.taskbar_dy = self.taskbar_height();
 			self.sync_mini_offset();
 			self.apply_taskbar();
-		} else {
-			self.anim = Some(anim);
 		}
+		// Keep the animation object: `exit_started()` must stay true (no header
+		// on the last frame) until the session hides the overlay.
+		self.anim = Some(anim);
 		self.invalidate();
 	}
 
@@ -1394,6 +1740,7 @@ impl App {
 			(elapsed / dive.dur).clamp(0.0, 1.0)
 		};
 		let e = ease_in_out(t);
+		dive.progress = t;
 
 		// The same closing choreography as a plain exit: the strip slides away
 		// and the taskbar comes back to its real place.
@@ -1423,20 +1770,10 @@ impl App {
 			}
 		}
 
-		if t >= 1.0 {
-			self.finish_dive(dive);
-			return;
-		}
+		// The copies stay registered until the session hides the overlay and
+		// the switch reveals the real windows.
 		self.dive = Some(dive);
 		self.invalidate();
-	}
-
-	fn finish_dive(&mut self, dive: Dive) {
-		debug_log("dive complete");
-		// The instant switch cloaks the overlay exactly when the thumbnails sit
-		// on their real windows, so the desktop appears already in place. The
-		// flight copies stay registered until the overlay is hidden.
-		self.finish_overlay(Some(dive.target));
 	}
 
 	fn scene_key(&self, width: i32, height: i32) -> SceneKey {
@@ -1766,6 +2103,7 @@ impl App {
 	}
 
 	fn on_mouse_move(&mut self, lparam: LPARAM) {
+		self.got_mouse_move = true;
 		if self.dive.is_some() {
 			return;
 		}
@@ -1808,30 +2146,26 @@ impl App {
 			self.view
 		));
 
-		// A window inside a desktop miniature: zoom into that desktop and then
-		// jump straight to the window. Falls back to the ordinary activation when
-		// no desktop switch (or no instant switch) is involved.
+		// A window inside a desktop miniature: dive into that desktop and then
+		// jump straight to the window.
 		if let Some((d, Some(t))) = self.hit_mini(x, y) {
 			if let Some(win) = self.minis.get(d).and_then(|m| m.thumbs.get(t)) {
-				let win = win.win.clone();
-				if self.begin_dive(d, &win) {
-					return;
-				}
-				self.activate_window(&win);
+				self.request = Some(Request::Dive {
+					mini: d,
+					win: win.win.clone(),
+				});
 			}
 			return;
 		}
-		// The card or its label: preview that desktop.
+		// The card or its label: preview that desktop on every monitor.
 		if let Some((d, None)) = self.hit_mini(x, y) {
-			self.set_view(d);
+			self.request = Some(Request::View(d));
 			return;
 		}
 		if let Some(i) = self.hit_thumb(x, y) {
-			self.begin_exit(Some(i));
-		} else if self.strip.contains(x, y) {
-			// Clicks on empty strip space do nothing.
-		} else {
-			self.begin_exit(None);
+			self.request = Some(Request::Exit { chosen: Some(i) });
+		} else if !self.strip.contains(x, y) {
+			self.request = Some(Request::Exit { chosen: None });
 		}
 	}
 
@@ -1843,7 +2177,7 @@ impl App {
 		let step: isize = if delta > 0 { -1 } else { 1 };
 		let target = self.view as isize + step;
 		if target >= 0 && (target as usize) < self.desktops.list.len() {
-			self.set_view(target as usize);
+			self.request = Some(Request::View(target as usize));
 		}
 	}
 
@@ -1852,11 +2186,18 @@ impl App {
 			return;
 		}
 		match vk {
-			VK_ESCAPE => self.begin_exit(None),
-			VK_LEFT => self.set_view(self.view.saturating_sub(1)),
+			VK_ESCAPE => self.request = Some(Request::Exit { chosen: None }),
+			VK_LEFT => {
+				let target = self.view.saturating_sub(1);
+				if target != self.view {
+					self.request = Some(Request::View(target));
+				}
+			}
 			VK_RIGHT => {
-				let next = (self.view + 1).min(self.desktops.list.len().saturating_sub(1));
-				self.set_view(next);
+				let target = (self.view + 1).min(self.desktops.list.len().saturating_sub(1));
+				if target != self.view {
+					self.request = Some(Request::View(target));
+				}
 			}
 			_ => {}
 		}
@@ -2546,7 +2887,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 				0
 			}
 			WM_RBUTTONDOWN => {
-				app.begin_exit(None);
+				if !app.exit_started() && app.dive.is_none() {
+					app.request = Some(Request::Exit { chosen: None });
+				}
 				0
 			}
 			WM_MOUSEWHEEL => {
@@ -2562,7 +2905,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 				1
 			}
 			WM_CLOSE => {
-				app.begin_exit(None);
+				if !app.exit_started() && app.dive.is_none() {
+					app.request = Some(Request::Exit { chosen: None });
+				}
 				0
 			}
 			WM_DESTROY => {
@@ -2578,4 +2923,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 	};
 	IN_WNDPROC.store(false, Ordering::Relaxed);
 	result
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn windows_go_to_the_monitor_they_cover_most() {
+		let monitors = [
+			Rect::new(0.0, 0.0, 1920.0, 1080.0),
+			Rect::new(1920.0, 0.0, 3840.0, 1080.0),
+		];
+		assert_eq!(
+			monitor_of(&monitors, Rect::new(100.0, 100.0, 800.0, 700.0)),
+			0
+		);
+		assert_eq!(
+			monitor_of(&monitors, Rect::new(2000.0, 100.0, 2800.0, 700.0)),
+			1
+		);
+		// Straddling the seam: the larger half wins.
+		assert_eq!(
+			monitor_of(&monitors, Rect::new(1500.0, 100.0, 2500.0, 700.0)),
+			1
+		);
+		assert_eq!(
+			monitor_of(&monitors, Rect::new(1400.0, 100.0, 2200.0, 700.0)),
+			0
+		);
+		// Entirely off screen: the nearest monitor by centre.
+		assert_eq!(
+			monitor_of(&monitors, Rect::new(5000.0, 0.0, 5400.0, 300.0)),
+			1
+		);
+	}
 }

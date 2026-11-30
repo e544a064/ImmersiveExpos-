@@ -7,12 +7,17 @@ A spatial, Task View–like window switcher for Windows, written in pure Rust wi
 
 ## What it does
 
-The program lives in the notification area and opens a full-screen overlay over
-the monitor the pointer is on - from the **top-left hot corner** or from its
-tray menu. The overlay shows every top-level window as a **live DWM thumbnail**:
+The program lives in the notification area and opens a full-screen overlay on
+**every monitor** - from the **top-left hot corner** or from its tray menu. Each
+monitor gets its own view of only the windows that sit on it, shown as **live
+DWM thumbnails**:
 
 * Thumbnails start **exactly where their windows are**, at their real size and
   with the same stacking order.
+* Every monitor has its own **view**: its own packed layout, wallpaper crop and
+  left-hand strip, showing only the windows that live on that monitor. A window
+  that straddles screens belongs to the one it covers most. Monitors keep their
+  own DPI scaling, so a 5K portrait screen and a 1440p one both look right.
 * Every preview uses the desktop's **wallpaper** — the main view and each
   left-hand miniature. Per-desktop wallpapers are used where Windows stores
   one, otherwise the current wallpaper. Each one is laid out exactly like the
@@ -54,10 +59,10 @@ With no arguments `ImmersiveExposé` starts as a small resident utility: a
 notification-area icon plus a hot corner in the top-left of whichever monitor
 the pointer is on. (It shows up as **ImmersiveExposé** in the tray.)
 
-* Resting the pointer in the corner for **400 ms** opens the overlay there; a
-  quick pass through does nothing. The corner is 4 px at 96 DPI, scaled by that
-  monitor's DPI, and works on any monitor - including ones left of or above the
-  primary display.
+* Resting the pointer in the corner for **400 ms** opens the overlay on every
+  monitor; a quick pass through does nothing. The corner is 4 px at 96 DPI,
+  scaled by that monitor's DPI, and works on any monitor - including ones left
+  of or above the primary display.
 * Nothing happens while the pointer is **hidden or suppressed** (fullscreen
   video, games) or while a mouse button is held (dragging a window).
 * After an opening the pointer must **leave the corner** before it can open

@@ -29,6 +29,8 @@ pub type LPVOID = *mut c_void;
 
 pub type WNDPROC = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 pub type WNDENUMPROC = unsafe extern "system" fn(HWND, LPARAM) -> BOOL;
+pub type MONITORENUMPROC =
+	unsafe extern "system" fn(HMONITOR, HDC, *mut RECT, LPARAM) -> BOOL;
 
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
@@ -642,6 +644,12 @@ extern "system" {
 	) -> HBITMAP;
 	pub fn MonitorFromPoint(pt: POINT, flags: u32) -> HMONITOR;
 	pub fn GetMonitorInfoW(mon: HMONITOR, mi: *mut MONITORINFO) -> BOOL;
+	pub fn EnumDisplayMonitors(
+		hdc: HDC,
+		clip: *const RECT,
+		cb: MONITORENUMPROC,
+		data: LPARAM,
+	) -> BOOL;
 	pub fn EnumWindows(cb: WNDENUMPROC, lparam: LPARAM) -> BOOL;
 	pub fn IsWindow(hwnd: HWND) -> BOOL;
 	pub fn IsWindowVisible(hwnd: HWND) -> BOOL;
