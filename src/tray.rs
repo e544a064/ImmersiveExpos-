@@ -22,9 +22,6 @@ const TIMER_POLL: usize = 1;
 /// 16 ms keeps the dwell accurate; the corner work itself is a handful of
 /// cheap queries.
 const POLL_MS: u32 = 16;
-/// Only ask for the monitor DPI once the pointer is this close to the corner.
-const CORNER_PROBE: i32 = 48;
-
 const ID_OPEN: usize = 1;
 const ID_PAUSE: usize = 2;
 const ID_EXIT: usize = 3;
@@ -59,7 +56,6 @@ struct Tray {
 	hwnd: HWND,
 	settings: Settings,
 	corner: HotCorner,
-	size_px: i32,
 	paused: bool,
 	want_open: bool,
 	overlay_open: bool,
@@ -69,6 +65,9 @@ struct Tray {
 	icon_paused: HICON,
 	taskbar_created: u32,
 	options: CornerOptions,
+	/// When the current hot-corner request is due to appear (None for menu and
+	/// hand-off opens, which do not wait).
+	fire_at: Option<Instant>,
 }
 
 pub fn run(settings: Settings, options: CornerOptions) -> Result<(), String> {
@@ -121,7 +120,6 @@ pub fn run(settings: Settings, options: CornerOptions) -> Result<(), String> {
 			hwnd,
 			settings,
 			corner: HotCorner::new(options.delay_ms, options.cooldown_ms),
-			size_px: options.size_px,
 			paused: false,
 			want_open: false,
 			overlay_open: false,
@@ -131,6 +129,7 @@ pub fn run(settings: Settings, options: CornerOptions) -> Result<(), String> {
 			icon_paused,
 			taskbar_created: 0,
 			options,
+			fire_at: None,
 		});
 		SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *tray as *mut Tray as isize);
 		tray.start();
@@ -144,21 +143,38 @@ pub fn run(settings: Settings, options: CornerOptions) -> Result<(), String> {
 			}
 			if msg.message == WM_OPEN {
 				(*ptr).want_open = true;
-				continue;
+				(*ptr).fire_at = None;
 			}
 			TranslateMessage(&msg);
 			DispatchMessageW(&msg);
 
 			// Opening the overlay runs its own message loop, so it happens here
-			// rather than inside the window procedure.
-			let want = {
+			// rather than inside the window procedure. A hot-corner request is
+			// already loading in `ui::run`, which waits for the dwell before it
+			// shows anything.
+			let (want, fire_at) = {
 				let t = &mut *ptr;
 				let want = t.want_open && !t.overlay_open;
 				t.want_open = false;
-				want
+				(want, t.fire_at.take())
 			};
 			if want {
-				open_overlay(ptr);
+				let gate = match fire_at {
+					Some(at) => {
+						let options = (*ptr).options;
+						Some(ui::Gate {
+							not_before: at,
+							still_inside: Box::new(move || still_in_corner(options)),
+						})
+					}
+					None => None,
+				};
+				let shown = open_overlay(ptr, gate);
+				if shown {
+					if let Some(at) = fire_at {
+						(*ptr).corner.mark_fired(at);
+					}
+				}
 			}
 			if (*ptr).quit {
 				break;
@@ -175,21 +191,26 @@ pub fn run(settings: Settings, options: CornerOptions) -> Result<(), String> {
 }
 
 /// Open the overlay and come back to the tray loop when it closes.
-fn open_overlay(tray: *mut Tray) {
+fn open_overlay(tray: *mut Tray, gate: Option<ui::Gate>) -> bool {
 	unsafe {
 		let settings = (*tray).settings.clone();
 		(*tray).overlay_open = true;
 		(*tray).want_open = false;
 		KillTimer((*tray).hwnd, TIMER_POLL);
 
-		let result = ui::run(settings);
+		let result = ui::run(settings, gate);
 
 		(*tray).overlay_open = false;
 		(*tray).corner.disarm();
 		SetTimer((*tray).hwnd, TIMER_POLL, POLL_MS, 0);
-		if let Err(err) = result {
-			ui::debug_log(&format!("overlay failed: {err}"));
-			(*tray).balloon("ImmersiveExposé could not open", &err);
+		match result {
+			Ok(ui::Open::Shown) => true,
+			Ok(ui::Open::Cancelled) => false,
+			Err(err) => {
+				ui::debug_log(&format!("overlay failed: {err}"));
+				(*tray).balloon("ImmersiveExposé could not open", &err);
+				false
+			}
 		}
 	}
 }
@@ -285,55 +306,38 @@ impl Tray {
 		if self.paused || self.overlay_open || self.want_open {
 			return;
 		}
-		unsafe {
-			let mut pt = POINT::default();
-			if GetCursorPos(&mut pt) == 0 {
-				return;
-			}
-			let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-			if mon == 0 {
-				self.corner.disarm();
-				return;
-			}
-			let mut mi = MONITORINFO {
-				cbSize: core::mem::size_of::<MONITORINFO>() as u32,
-				..Default::default()
-			};
-			if GetMonitorInfoW(mon, &mut mi) == 0 {
-				self.corner.disarm();
-				return;
-			}
-			let area = mi.rcMonitor;
-			let near = pt.x >= area.left
-				&& pt.x < area.left + CORNER_PROBE
-				&& pt.y >= area.top
-				&& pt.y < area.top + CORNER_PROBE;
-			let inside = near && {
-				let size = scaled_corner(mon, self.size_px);
-				pt.x < area.left + size && pt.y < area.top + size
-			};
-
-			// Fullscreen games and video players hide or suppress the pointer;
-			// their corners must not open anything.
-			let mut ci = CURSORINFO {
-				cbSize: core::mem::size_of::<CURSORINFO>() as u32,
-				..Default::default()
-			};
-			let visible = GetCursorInfo(&mut ci) != 0 && ci.flags & CURSOR_SHOWING != 0;
-			let pressed = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
-				.iter()
-				.any(|vk| (GetAsyncKeyState(*vk) as u16 & 0x8000) != 0);
-
-			if self.corner.tick(Instant::now(), inside && visible && !pressed) {
-				ui::debug_log("hot corner triggered");
+		let inside = still_in_corner(self.options);
+		let now = Instant::now();
+		let fired = self.corner.tick(now, inside);
+		if !inside {
+			return;
+		}
+		if fired {
+			// The corner only became eligible while polling (the cooldown was
+			// still running when the pointer arrived): build now and show as
+			// soon as it is ready.
+			ui::debug_log("hot corner: start loading (late)");
+			self.want_open = true;
+			self.fire_at = Some(now);
+			return;
+		}
+		// Start loading as soon as the pointer settles in the corner, so the
+		// dwell and the build overlap instead of adding up.
+		if self.corner.can_start(now) {
+			if let Some(at) = self.corner.planned_fire() {
+				ui::debug_log("hot corner: start loading");
 				self.want_open = true;
+				self.fire_at = Some(at);
 			}
 		}
 	}
 
 	fn on_tray(&mut self, event: LPARAM) {
 		match (event as u32) & 0xFFFF {
-			WM_LBUTTONDBLCLK => self.want_open = true,
+			WM_LBUTTONDBLCLK => {
+				self.want_open = true;
+				self.fire_at = None;
+			}
 			WM_RBUTTONUP | WM_CONTEXTMENU => self.show_menu(),
 			_ => {}
 		}
@@ -382,7 +386,10 @@ impl Tray {
 	fn command(&mut self, id: usize) {
 		ui::debug_log(&format!("tray command {id}"));
 		match id {
-			ID_OPEN => self.want_open = true,
+			ID_OPEN => {
+				self.want_open = true;
+				self.fire_at = None;
+			}
 			ID_PAUSE => {
 				self.paused = !self.paused;
 				if self.paused {
@@ -393,6 +400,51 @@ impl Tray {
 			ID_EXIT => self.quit = true,
 			_ => {}
 		}
+	}
+}
+
+/// True while the pointer is inside the hot corner of its monitor, visible and
+/// with no mouse button held.
+fn still_in_corner(options: CornerOptions) -> bool {
+	unsafe {
+		let mut pt = POINT::default();
+		if GetCursorPos(&mut pt) == 0 {
+			return false;
+		}
+		let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+		if mon == 0 {
+			return false;
+		}
+		let mut mi = MONITORINFO {
+			cbSize: core::mem::size_of::<MONITORINFO>() as u32,
+			..Default::default()
+		};
+		if GetMonitorInfoW(mon, &mut mi) == 0 {
+			return false;
+		}
+		let area = mi.rcMonitor;
+		let size = scaled_corner(mon, options.size_px);
+		if (
+			pt.x < area.left
+			|| pt.x >= area.left + size
+			|| pt.y < area.top
+			|| pt.y >= area.top + size
+		) {
+			return false;
+		}
+		let mut ci = CURSORINFO {
+			cbSize: core::mem::size_of::<CURSORINFO>() as u32,
+			..Default::default()
+		};
+		if GetCursorInfo(&mut ci) == 0 || ci.flags & CURSOR_SHOWING == 0 {
+			return false;
+		}
+		for vk in [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2] {
+			if (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 {
+				return false;
+			}
+		}
+		true
 	}
 }
 

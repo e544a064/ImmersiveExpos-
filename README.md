@@ -66,10 +66,13 @@ With no arguments `ImmersiveExposé` starts as a small resident utility: a
 notification-area icon plus a hot corner in the top-left of whichever monitor
 the pointer is on. (It shows up as **ImmersiveExposé** in the tray.)
 
-* Resting the pointer in the corner for **400 ms** opens the overlay on every
-  monitor; a quick pass through does nothing. The corner is 4 px at 96 DPI,
-  scaled by that monitor's DPI, and works on any monitor - including ones left
-  of or above the primary display.
+* Resting the pointer in the corner opens the overlay on every monitor. The
+  overlay **starts loading as soon as the pointer settles there**, so the
+  400 ms dwell and the loading overlap: it appears 400 ms after entry, or as
+  soon as the build finishes if that takes longer. Moving the pointer away
+  before it appears cancels the open (a quick pass through does nothing). The
+  corner is 4 px at 96 DPI, scaled by that monitor's DPI, and works on any
+  monitor - including ones left of or above the primary display.
 * Nothing happens while the pointer is **hidden or suppressed** (fullscreen
   video, games) or while a mouse button is held (dragging a window).
 * After an opening the pointer must **leave the corner** before it can open

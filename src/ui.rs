@@ -783,7 +783,26 @@ fn monitor_of(monitors: &[Rect], rect: Rect) -> usize {
 	best
 }
 
-pub fn run(settings: Settings) -> Result<(), String> {
+/// A hot-corner open that is already being built but must not appear before
+/// `not_before`. If `still_inside` turns false in the meantime the hidden
+/// overlay is thrown away and nothing is shown.
+pub struct Gate {
+	pub not_before: Instant,
+	pub still_inside: Box<dyn Fn() -> bool>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Open {
+	Shown,
+	Cancelled,
+}
+
+fn gate_cancelled(gate: &Option<Gate>) -> bool {
+	gate.as_ref().is_some_and(|g| !(g.still_inside)())
+}
+
+pub fn run(settings: Settings, gate: Option<Gate>) -> Result<Open, String> {
+	let started = Instant::now();
 	unsafe {
 		SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	}
@@ -821,6 +840,9 @@ pub fn run(settings: Settings) -> Result<(), String> {
 	for win in scan.windows {
 		let monitor = monitor_of(&monitors, win.rect);
 		buckets[monitor].push(win);
+	}
+	if gate_cancelled(&gate) {
+		return Ok(Open::Cancelled);
 	}
 
 	let instance = unsafe { GetModuleHandleW(core::ptr::null()) };
@@ -863,11 +885,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
 			)
 		};
 		if hwnd == 0 {
-			for h in &hwnds {
-				unsafe {
-					DestroyWindow(*h);
-				}
-			}
+			teardown(&mut apps, &hwnds);
 			return Err("CreateWindowExW failed".into());
 		}
 		hwnds.push(hwnd);
@@ -886,6 +904,11 @@ pub fn run(settings: Settings) -> Result<(), String> {
 			windows,
 			view,
 		));
+		if gate_cancelled(&gate) {
+			debug_log("hot corner: cancelled while loading");
+			teardown(&mut apps, &hwnds);
+			return Ok(Open::Cancelled);
+		}
 	}
 
 	// The vector is complete now, so the window procedures can point at the
@@ -899,6 +922,28 @@ pub fn run(settings: Settings) -> Result<(), String> {
 			UpdateWindow(app.hwnd);
 		}
 	}
+
+	// The overlay is built and painted, but still hidden. Wait for the corner's
+	// dwell to finish; if the pointer leaves before that, drop the lot.
+	if let Some(gate) = &gate {
+		loop {
+			if !(gate.still_inside)() {
+				debug_log("hot corner: cancelled before showing");
+				teardown(&mut apps, &hwnds);
+				return Ok(Open::Cancelled);
+			}
+			let now = Instant::now();
+			if now >= gate.not_before {
+				break;
+			}
+			let remaining = gate.not_before.saturating_duration_since(now);
+			std::thread::sleep(remaining.min(Duration::from_millis(5)));
+		}
+	}
+	debug_log(&format!(
+		"overlay ready in {:.0}ms",
+		started.elapsed().as_secs_f64() * 1000.0
+	));
 
 	for app in &apps {
 		unsafe {
@@ -949,23 +994,28 @@ pub fn run(settings: Settings) -> Result<(), String> {
 	};
 	let code = session.message_loop();
 
-	for app in &session.apps {
+	teardown(&mut session.apps, &hwnds);
+	if code == 0 {
+		Ok(Open::Shown)
+	} else {
+		Err(format!("window loop exited with {code}"))
+	}
+}
+
+/// Drop a partially or fully built overlay without showing it.
+fn teardown(apps: &mut Vec<App>, hwnds: &[HWND]) {
+	for app in apps.iter() {
 		unsafe {
 			SetWindowLongPtrW(app.hwnd, GWLP_USERDATA, 0);
 		}
 	}
-	session.apps.clear();
+	apps.clear();
 	for hwnd in hwnds {
 		unsafe {
-			if IsWindow(hwnd) != 0 {
-				DestroyWindow(hwnd);
+			if IsWindow(*hwnd) != 0 {
+				DestroyWindow(*hwnd);
 			}
 		}
-	}
-	if code == 0 {
-		Ok(())
-	} else {
-		Err(format!("window loop exited with {code}"))
 	}
 }
 

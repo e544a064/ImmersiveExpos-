@@ -40,6 +40,37 @@ impl HotCorner {
 		self.armed = false;
 	}
 
+	/// True when the corner is armed and the cooldown would let an activation
+	/// start now. The shell starts loading the overlay as soon as this is true,
+	/// so it does not begin during the cooldown or before a re-arm.
+	pub fn can_start(&self, now: Instant) -> bool {
+		if !self.armed {
+			return false;
+		}
+		match self.last_fire {
+			Some(last) => now.saturating_duration_since(last) >= self.cooldown,
+			None => true,
+		}
+	}
+
+	/// When the current visit would fire if the pointer stays. The dwell and
+	/// the cooldown both have to pass.
+	pub fn planned_fire(&self) -> Option<Instant> {
+		let since = self.inside_since?;
+		let dwell_at = since + self.dwell;
+		Some(match self.last_fire {
+			Some(last) => dwell_at.max(last + self.cooldown),
+			None => dwell_at,
+		})
+	}
+
+	/// Record that the corner fired at `at`, so the cooldown starts there.
+	pub fn mark_fired(&mut self, at: Instant) {
+		self.armed = false;
+		self.inside_since = None;
+		self.last_fire = Some(at);
+	}
+
 	/// Advance the state machine. `inside` must already account for the pointer
 	/// being visible and for no mouse button being held.
 	pub fn tick(&mut self, now: Instant, inside: bool) -> bool {
@@ -160,6 +191,27 @@ mod tests {
 		assert!(!corner.tick(t + Duration::from_millis(5100), false));
 		assert!(!corner.tick(t + Duration::from_millis(5150), true));
 		assert!(corner.tick(t + Duration::from_millis(5250), true));
+	}
+
+	#[test]
+	fn planned_fire_covers_the_dwell_and_the_cooldown() {
+		let mut corner = HotCorner::new(400, 1200);
+		let t = at(0);
+		assert!(!corner.tick(t, false));
+		assert!(corner.can_start(t));
+		assert!(!corner.tick(t + Duration::from_millis(100), true));
+		assert_eq!(corner.planned_fire(), Some(t + Duration::from_millis(500)));
+		corner.mark_fired(t + Duration::from_millis(500));
+		assert!(!corner.can_start(t + Duration::from_millis(600)));
+		assert!(!corner.tick(t + Duration::from_millis(600), false));
+		assert!(!corner.tick(t + Duration::from_millis(700), true));
+		assert!(!corner.can_start(t + Duration::from_millis(800)));
+		assert_eq!(
+			corner.planned_fire(),
+			Some(t + Duration::from_millis(1700)),
+			"the cooldown outlasts the dwell"
+		);
+		assert!(corner.can_start(t + Duration::from_millis(1700)));
 	}
 
 	#[test]

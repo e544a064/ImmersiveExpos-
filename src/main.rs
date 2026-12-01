@@ -137,7 +137,7 @@ fn main() {
 	}
 
 	let result = if once {
-		ui::run(settings)
+		ui::run(settings, None).map(|_| ())
 	} else {
 		tray::run(settings, corner)
 	};
