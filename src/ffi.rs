@@ -18,6 +18,7 @@ pub type HINSTANCE = isize;
 pub type HKEY = isize;
 pub type HMENU = isize;
 pub type HGDIOBJ = isize;
+pub type HRGN = isize;
 pub type HTHUMBNAIL = isize;
 pub type LRESULT = isize;
 pub type WPARAM = usize;
@@ -740,6 +741,8 @@ extern "system" {
 	pub fn DeleteDC(hdc: HDC) -> BOOL;
 	pub fn DeleteObject(obj: HGDIOBJ) -> BOOL;
 	pub fn SelectObject(hdc: HDC, obj: HGDIOBJ) -> HGDIOBJ;
+	pub fn ExcludeClipRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+	pub fn SelectClipRgn(hdc: HDC, rgn: HRGN) -> i32;
 	pub fn GetStockObject(index: i32) -> HGDIOBJ;
 	pub fn CreateDIBSection(
 		hdc: HDC,

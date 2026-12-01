@@ -133,6 +133,25 @@ struct Scene {
 	key: SceneKey,
 }
 
+/// Offscreen buffer for the strip's swept band. The wallpaper and the strip
+/// at its new position are composed here and then put on screen in one blit,
+/// so DWM never samples a frame with the strip half moved.
+struct Band {
+	dc: HDC,
+	bitmap: HBITMAP,
+	width: i32,
+	height: i32,
+}
+
+impl Drop for Band {
+	fn drop(&mut self) {
+		unsafe {
+			DeleteDC(self.dc);
+			DeleteObject(self.bitmap);
+		}
+	}
+}
+
 /// The state the last painted frame represented. Comparing it to the current
 /// state gives the small set of rectangles that actually have to be redrawn.
 #[derive(Default)]
@@ -374,6 +393,7 @@ pub struct App {
 	/// miniatures added or removed).
 	scene_rev: u64,
 	strip_layer: Option<StripLayer>,
+	strip_band: Option<Band>,
 	taskbar: Option<Taskbar>,
 	/// Windows that were above the taskbar when the overlay opened (usually
 	/// just topmost ones); the taskbar thumbnail is inserted below them.
@@ -977,6 +997,7 @@ impl App {
 			scene: None,
 			scene_rev: 0,
 			strip_layer: None,
+			strip_band: None,
 			taskbar: None,
 			taskbar_above: Vec::new(),
 			strip_dx: 0.0,
@@ -1910,6 +1931,41 @@ impl App {
 	}
 
 	/// Strip content, painted once into a strip sized bitmap.
+	fn ensure_band(&mut self, width: i32, height: i32) -> HDC {
+		if let Some(band) = &self.strip_band {
+			if band.width >= width && band.height >= height {
+				return band.dc;
+			}
+		}
+		self.strip_band = None;
+		unsafe {
+			let screen = GetDC(0);
+			if screen == 0 {
+				return 0;
+			}
+			let dc = CreateCompatibleDC(screen);
+			let bitmap = CreateCompatibleBitmap(screen, width.max(1), height.max(1));
+			ReleaseDC(0, screen);
+			if dc == 0 || bitmap == 0 {
+				if dc != 0 {
+					DeleteDC(dc);
+				}
+				if bitmap != 0 {
+					DeleteObject(bitmap);
+				}
+				return 0;
+			}
+			SelectObject(dc, bitmap);
+			self.strip_band = Some(Band {
+				dc,
+				bitmap,
+				width: width.max(1),
+				height: height.max(1),
+			});
+		}
+		self.strip_band.as_ref().map(|b| b.dc).unwrap_or(0)
+	}
+
 	fn strip_key(&self) -> StripKey {
 		StripKey {
 			width: self.strip.w().round().max(1.0) as i32,
@@ -2412,59 +2468,118 @@ impl App {
 		let width = client.width();
 		let height = client.height();
 
-		// Paint straight into the window: GDI clips everything to the update
-		// region, which is only the part that actually changed. DWM already
-		// double-buffers the window's surface, so a full-screen backbuffer
-		// would only add another copy per frame.
 		let c = Canvas {
 			hdc,
 			dpi: self.dpi,
 			origin: (self.screen.left, self.screen.top),
 		};
-		{
-			// The background, wallpaper and strip only change with the view or
-			// the hover state; blit the cached copy and paint just the moving
-			// thumbnails.
-			let scene = self.ensure_scene(width, height);
-			if scene != 0 {
-				unsafe {
-					BitBlt(hdc, 0, 0, width, height, scene, 0, 0, SRCCOPY);
-				}
-			} else {
-				self.paint_scene_background(&c);
-			}
 
-			let (ox, oy) = (self.screen.left, self.screen.top);
-			let strip_dc = self.ensure_strip();
-			if strip_dc != 0 {
-				let dx = self.strip_dx.round() as i32;
-				let w = self.strip.w().round() as i32;
-				let h = self.strip.h().round() as i32;
-				unsafe {
-					BitBlt(
-						hdc,
-						(self.strip.left - ox).round() as i32 + dx,
-						(self.strip.top - oy).round() as i32,
-						w,
-						h,
-						strip_dc,
-						0,
-						0,
-						SRCCOPY,
-					);
-				}
-			}
+		let scene = self.ensure_scene(width, height);
+		let strip_dc = self.ensure_strip();
+		let (ox, oy) = (self.screen.left, self.screen.top);
 
-			let front = self.anim.as_ref().and_then(|a| a.chosen);
-			for i in 0..self.thumbs.len() {
-				if Some(i) != front {
-					self.paint_thumb(&c, i);
+		// The strip is the one large GDI element that moves every frame.
+		// Erasing its old place and then drawing the new one lets DWM sample
+		// the surface in between, which reads as a flicker. Compose the swept
+		// band (wallpaper + strip at its new place) offscreen instead and put
+		// it up with a single blit.
+		let strip_dirty = self.painted.strip != Some(self.strip_key())
+			|| (self.painted.strip_dx - self.strip_dx).abs() > 0.01;
+		let old_strip = self.strip_rect_at(self.painted.strip_dx);
+		let new_strip = self.strip_rect_at(self.strip_dx);
+		let band = Rect::new(
+			old_strip.left.min(new_strip.left),
+			old_strip.top.min(new_strip.top),
+			old_strip.right.max(new_strip.right),
+			old_strip.bottom.max(new_strip.bottom),
+		)
+		. intersection(&self.screen);
+		let mut band_blit: Option<(HDC, i32, i32, i32, i32)> = None;
+		if strip_dirty && scene != 0 && strip_dc != 0 && band.area() >= 1.0 {
+			let (bl, bt, br, bb) = band.translate(-ox, -oy).to_i32();
+			let bw = (br - bl).max(1);
+			let bh = (bb - bt).max(1);
+			let band_dc = self.ensure_band(bw, bh);
+			if band_dc != 0 {
+				unsafe {
+					BitBlt(band_dc, 0, 0, bw, bh, scene, bl, bt, SRCCOPY);
+				}
+				let visible = new_strip.intersection(&self.screen);
+				if visible.area() >= 1.0 {
+					let (vl, vt, vr, vb) = visible.translate(-ox, -oy).to_i32();
+					let sx = (visible.left - new_strip.left).round() as i32;
+					let sy = (visible.top - new_strip.top).round() as i32;
+					unsafe {
+						BitBlt(
+							band_dc,
+							vl - bl,
+							vt - bt,
+							(vr - vl).max(1),
+							(vb - vt).max(1),
+							strip_dc,
+							sx.max(0),
+							sy.max(0),
+							SRCCOPY,
+						);
+					}
+				}
+				band_blit = Some((band_dc, bl, bt, bw, bh));
+			}
+		}
+
+		if let Some((_, bl, bt, bw, bh)) = band_blit {
+			unsafe {
+				ExcludeClipRect(hdc, bl, bt, bl + bw, bt + bh);
+			}
+		}
+		if scene != 0 {
+			unsafe {
+				BitBlt(hdc, 0, 0, width, height, scene, 0, 0, SRCCOPY);
+			}
+		} else {
+			self.paint_scene_background(&c);
+		}
+		if band_blit.is_some() {
+			unsafe {
+				SelectClipRgn(hdc, 0);
+			}
+		}
+
+		match band_blit {
+			Some((band_dc, bl, bt, bw, bh)) => unsafe {
+				BitBlt(hdc, bl, bt, bw, bh, band_dc, 0, 0, SRCCOPY);
+			},
+			None => {
+				if strip_dc != 0 {
+					let dx = self.strip_dx.round() as i32;
+					let w = self.strip.w().round() as i32;
+					let h = self.strip.h().round() as i32;
+					unsafe {
+						BitBlt(
+							hdc,
+							(self.strip.left - ox).round() as i32 + dx,
+							(self.strip.top - oy).round() as i32,
+							w,
+							h,
+							strip_dc,
+							0,
+							0,
+							SRCCOPY,
+						);
+					}
 				}
 			}
-			if let Some(i) = front {
-				if i < self.thumbs.len() {
-					self.paint_thumb(&c, i);
-				}
+		}
+
+		let front = self.anim.as_ref().and_then(|a| a.chosen);
+		for i in 0..self.thumbs.len() {
+			if Some(i) != front {
+				self.paint_thumb(&c, i);
+			}
+		}
+		if let Some(i) = front {
+			if i < self.thumbs.len() {
+				self.paint_thumb(&c, i);
 			}
 		}
 
