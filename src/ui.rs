@@ -112,22 +112,6 @@ impl Drop for Thumb {
 /// Off-screen copy of the whole overlay. Everything is painted here and then
 /// blitted to the window in a single operation, so a repaint can never expose a
 /// half-drawn frame (which looked like flicker, especially on hover changes).
-struct BackBuffer {
-	dc: HDC,
-	bitmap: HBITMAP,
-	width: i32,
-	height: i32,
-}
-
-impl Drop for BackBuffer {
-	fn drop(&mut self) {
-		unsafe {
-			DeleteDC(self.dc);
-			DeleteObject(self.bitmap);
-		}
-	}
-}
-
 /// Everything that only changes when the view, the desktop list or the hover
 /// state changes: background, wallpaper, the left strip and the header. Kept in
 /// its own memory bitmap so an animation frame is just one blit plus the
@@ -147,6 +131,18 @@ struct Scene {
 	dc: HDC,
 	bitmap: HBITMAP,
 	key: SceneKey,
+}
+
+/// The state the last painted frame represented. Comparing it to the current
+/// state gives the small set of rectangles that actually have to be redrawn.
+#[derive(Default)]
+struct Painted {
+	scene: Option<SceneKey>,
+	strip: Option<StripKey>,
+	strip_dx: f64,
+	thumbs: Vec<Rect>,
+	dive: Vec<Rect>,
+	hover_thumb: Option<usize>,
 }
 
 impl Drop for Scene {
@@ -369,7 +365,9 @@ pub struct App {
 	gap: f64,
 	wallpapers: Vec<Rc<Wallpaper>>,
 	wallpaper_for: Vec<Option<usize>>,
-	backbuffer: Option<BackBuffer>,
+	/// What the last painted frame left on the window; the next frame only
+	/// invalidates the parts that differ.
+	painted: Painted,
 	logged_first_paint: bool,
 	scene: Option<Scene>,
 	/// Bumped whenever the static layer's content changes (layout rebuilds,
@@ -396,11 +394,14 @@ struct Session {
 	/// target and every overlay hides.
 	close: Option<Close>,
 	quit: bool,
+	/// Frames drawn for the current close, for the debug log.
+	frames: u32,
 }
 
 struct Close {
 	source: usize,
 	target: Option<Activate>,
+	started_at: Instant,
 	end_at: Instant,
 }
 
@@ -485,9 +486,11 @@ impl Session {
 					app.start_leave(start, dur, up, desktop);
 				}
 			}
+			self.frames = 0;
 			self.close = Some(Close {
 				source,
 				target: Some(target),
+				started_at: start,
 				end_at: start + Duration::from_secs_f64(dur),
 			});
 			return;
@@ -524,9 +527,11 @@ impl Session {
 			"close on {} overlay(s), chosen={chosen:?}",
 			self.apps.len()
 		));
+		self.frames = 0;
 		self.close = Some(Close {
 			source,
 			target,
+			started_at: start,
 			end_at: start + Duration::from_secs_f64(dur),
 		});
 	}
@@ -550,7 +555,20 @@ impl Session {
 		let Some(close) = self.close.take() else {
 			return;
 		};
-		debug_log("close complete");
+		let secs = close
+			.end_at
+			.saturating_duration_since(close.started_at)
+			.as_secs_f64();
+		debug_log(&format!(
+			"close complete ({} frames in {:.2}s, {:.0} fps)",
+			self.frames,
+			secs,
+			if secs > 0.0 {
+				self.frames as f64 / secs
+			} else {
+				0.0
+			}
+		));
 		if let Some(app) = self.apps.get_mut(close.source) {
 			app.activate_target(close.target);
 		}
@@ -611,6 +629,7 @@ impl Session {
 					GdiFlush();
 					DwmFlush();
 				}
+				self.frames = self.frames.saturating_add(1);
 				let due = self.close.as_ref().is_some_and(|c| now >= c.end_at);
 				if due {
 					self.finish();
@@ -888,6 +907,7 @@ pub fn run(settings: Settings) -> Result<(), String> {
 		apps,
 		close: None,
 		quit: false,
+		frames: 0,
 	};
 	let code = session.message_loop();
 
@@ -952,7 +972,7 @@ impl App {
 			gap: settings.gap * dpi / 96.0,
 			wallpapers: Vec::new(),
 			wallpaper_for: vec![None; desktop_count],
-			backbuffer: None,
+			painted: Painted::default(),
 			logged_first_paint: false,
 			scene: None,
 			scene_rev: 0,
@@ -1890,18 +1910,30 @@ impl App {
 	}
 
 	/// Strip content, painted once into a strip sized bitmap.
-	fn ensure_strip(&mut self) -> HDC {
-		let width = self.strip.w().round().max(1.0) as i32;
-		let height = self.screen.h().round().max(1.0) as i32;
-		let key = StripKey {
-			width,
-			height,
+	fn strip_key(&self) -> StripKey {
+		StripKey {
+			width: self.strip.w().round().max(1.0) as i32,
+			height: self.screen.h().round().max(1.0) as i32,
 			view: self.view,
 			current: self.desktops.current,
 			hover_mini: self.hover_mini,
 			hover_card: self.hover_card,
 			rev: self.scene_rev,
-		};
+		}
+	}
+
+	fn strip_rect_at(&self, dx: f64) -> Rect {
+		Rect::new(
+			self.strip.left + dx,
+			self.strip.top,
+			self.strip.right + dx,
+			self.strip.bottom,
+		)
+	}
+
+	fn ensure_strip(&mut self) -> HDC {
+		let key = self.strip_key();
+		let (width, height) = (key.width, key.height);
 		if let Some(layer) = &self.strip_layer {
 			if layer.key == key {
 				return layer.dc;
@@ -2055,46 +2087,149 @@ impl App {
 		}
 	}
 
-	fn ensure_backbuffer(&mut self, width: i32, height: i32) -> HDC {
-		if let Some(backbuffer) = &self.backbuffer {
-			if backbuffer.width == width && backbuffer.height == height {
-				return backbuffer.dc;
+	/// Bounds of the GDI chrome a thumbnail leaves around `rect`: its border
+	/// stroke and its label. Captured/placeholder thumbnails paint their whole
+	/// rectangle, so those are included too.
+	fn chrome_rects(&self, i: usize, rect: Rect) -> Vec<Rect> {
+		let s = self.dpi / 96.0;
+		let pad = 5.0 * s;
+		let mut out = Vec::with_capacity(6);
+		out.push(Rect::new(
+			rect.left - pad,
+			rect.top - pad,
+			rect.right + pad,
+			rect.top + pad,
+		));
+		out.push(Rect::new(
+			rect.left - pad,
+			rect.bottom - pad,
+			rect.right + pad,
+			rect.bottom + pad,
+		));
+		out.push(Rect::new(
+			rect.left - pad,
+			rect.top + pad,
+			rect.left + pad,
+			rect.bottom - pad,
+		));
+		out.push(Rect::new(
+			rect.right - pad,
+			rect.top + pad,
+			rect.right + pad,
+			rect.bottom - pad,
+		));
+		if let Some(t) = self.thumbs.get(i) {
+			if let Some(label) = self.label_rect_at(t, rect) {
+				out.push(label.inflate(2.0 * s));
+			}
+			if t.capture.is_some() || t.dwm.is_none() {
+				out.push(rect);
 			}
 		}
-		self.backbuffer = None;
+		out
+	}
 
-		unsafe {
-			let screen = GetDC(0);
-			if screen == 0 {
-				return 0;
+	/// Rectangles of the dive's snapshot thumbnails, which are painted by GDI
+	/// (the live ones are DWM thumbnails and need no repaint when they move).
+	fn dive_capture_rects(&self) -> Vec<Rect> {
+		let Some(dive) = &self.dive else {
+			return Vec::new();
+		};
+		let Some(mini) = self.minis.get(dive.desktop) else {
+			return Vec::new();
+		};
+		mini
+			. thumbs
+			. iter()
+			. enumerate()
+			. filter_map(|(i, t)| {
+				t.capture.as_ref()?;
+				dive.cur.get(i).copied()
+			})
+			. collect()
+	}
+
+	fn painted_state(&self) -> Painted {
+		Painted {
+			scene: Some(self.scene_key(
+				self.screen.w().round() as i32,
+				self.screen.h().round() as i32,
+			)),
+			strip: Some(self.strip_key()),
+			strip_dx: self.strip_dx,
+			thumbs: self.thumbs.iter().map(|t| t.cur).collect(),
+			dive: self.dive_capture_rects(),
+			hover_thumb: self.hover_thumb,
+		}
+	}
+
+	/// Invalidate only what changed since the last paint. The scene and strip
+	/// layers are static; during an animation the only moving pixels are the
+	/// thumbnail borders/labels, the sliding strip and snapshot thumbnails.
+	fn sync_dirty(&self) {
+		let width = self.screen.w().round() as i32;
+		let height = self.screen.h().round() as i32;
+		if self.painted.scene != Some(self.scene_key(width, height)) {
+			unsafe {
+				InvalidateRect(self.hwnd, core::ptr::null(), 0);
 			}
-			let dc = CreateCompatibleDC(screen);
-			let bitmap = CreateCompatibleBitmap(screen, width.max(1), height.max(1));
-			ReleaseDC(0, screen);
-			if dc == 0 || bitmap == 0 {
-				if dc != 0 {
-					DeleteDC(dc);
+			return;
+		}
+
+		let mut rects: Vec<Rect> = Vec::with_capacity(24);
+		if self.painted.strip != Some(self.strip_key()) {
+			rects.push(self.strip_rect_at(self.strip_dx));
+		}
+		if (self.painted.strip_dx - self.strip_dx).abs() > 0.01 {
+			rects.push(self.strip_rect_at(self.painted.strip_dx));
+			rects.push(self.strip_rect_at(self.strip_dx));
+		}
+		for (i, thumb) in self.thumbs.iter().enumerate() {
+			let old = self.painted.thumbs.get(i).copied();
+			if old != Some(thumb.cur) {
+				if let Some(old) = old {
+					rects.extend(self.chrome_rects(i, old));
 				}
-				if bitmap != 0 {
-					DeleteObject(bitmap);
-				}
-				return 0;
+				rects.extend(self.chrome_rects(i, thumb.cur));
 			}
-			SelectObject(dc, bitmap);
-			self.backbuffer = Some(BackBuffer {
-				dc,
-				bitmap,
-				width,
-				height,
-			});
-			self.backbuffer.as_ref().map(|b| b.dc).unwrap_or(0)
+		}
+		if self.painted.hover_thumb != self.hover_thumb {
+			for i in [self.painted.hover_thumb, self.hover_thumb]
+				. into_iter()
+				. flatten()
+			{
+				if let Some(t) = self.thumbs.get(i) {
+					rects.extend(self.chrome_rects(i, t.cur));
+				}
+			}
+		}
+		let dive = self.dive_capture_rects();
+		if dive != self.painted.dive {
+			rects.extend(self.painted.dive.iter().copied());
+			rects.extend(dive);
+		}
+
+		let (ox, oy) = (self.screen.left, self.screen.top);
+		for r in rects {
+			let visible = r.intersection(&self.screen);
+			if visible.area() < 1.0 {
+				continue;
+			}
+			let (l, t, right, bottom) = visible.translate(-ox, -oy).to_i32();
+			let rc = RECT {
+				left: l,
+				top: t,
+				right,
+				bottom,
+			};
+			unsafe {
+				InvalidateRect(self.hwnd, &rc, 0);
+			}
 		}
 	}
 
 	fn invalidate(&self) {
-		unsafe {
-			InvalidateRect(self.hwnd, core::ptr::null(), 0);
-		}
+		self.sync_dirty();
 	}
 
 	/* -------------------------------------------------------------- */
@@ -2108,16 +2243,20 @@ impl App {
 	}
 
 	fn label_rect(&self, t: &Thumb) -> Option<Rect> {
+		self.label_rect_at(t, t.cur)
+	}
+
+	fn label_rect_at(&self, _t: &Thumb, cur: Rect) -> Option<Rect> {
 		let s = self.dpi / 96.0;
-		if t.cur.w() < 70.0 * s {
+		if cur.w() < 70.0 * s {
 			return None;
 		}
-		let top = t.cur.bottom + 4.0 * s;
+		let top = cur.bottom + 4.0 * s;
 		let h = 18.0 * s;
 		if top + h > self.screen.bottom {
 			return None;
 		}
-		Some(Rect::new(t.cur.left, top, t.cur.right, top + h))
+		Some(Rect::new(cur.left, top, cur.right, top + h))
 	}
 
 	fn hit_thumb(&self, x: f64, y: f64) -> Option<usize> {
@@ -2272,11 +2411,13 @@ impl App {
 		}
 		let width = client.width();
 		let height = client.height();
-		let backbuffer = self.ensure_backbuffer(width, height);
-		let target = if backbuffer != 0 { backbuffer } else { hdc };
 
+		// Paint straight into the window: GDI clips everything to the update
+		// region, which is only the part that actually changed. DWM already
+		// double-buffers the window's surface, so a full-screen backbuffer
+		// would only add another copy per frame.
 		let c = Canvas {
-			hdc: target,
+			hdc,
 			dpi: self.dpi,
 			origin: (self.screen.left, self.screen.top),
 		};
@@ -2287,7 +2428,7 @@ impl App {
 			let scene = self.ensure_scene(width, height);
 			if scene != 0 {
 				unsafe {
-					BitBlt(target, 0, 0, width, height, scene, 0, 0, SRCCOPY);
+					BitBlt(hdc, 0, 0, width, height, scene, 0, 0, SRCCOPY);
 				}
 			} else {
 				self.paint_scene_background(&c);
@@ -2301,7 +2442,7 @@ impl App {
 				let h = self.strip.h().round() as i32;
 				unsafe {
 					BitBlt(
-						target,
+						hdc,
 						(self.strip.left - ox).round() as i32 + dx,
 						(self.strip.top - oy).round() as i32,
 						w,
@@ -2336,17 +2477,13 @@ impl App {
 						continue;
 					};
 					if let Some(capture) = &thumb.capture {
-						capture.draw(c.hdc, c.client(rect));
+						capture.draw(hdc, c.client(rect));
 					}
 				}
 			}
 		}
 
-		if backbuffer != 0 {
-			unsafe {
-				BitBlt(hdc, 0, 0, width, height, backbuffer, 0, 0, SRCCOPY);
-			}
-		}
+		self.painted = self.painted_state();
 
 		unsafe {
 			EndPaint(self.hwnd, &ps);

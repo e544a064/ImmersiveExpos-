@@ -23,7 +23,7 @@ DWM thumbnails**:
   one, otherwise the current wallpaper. Each one is laid out exactly like the
   real desktop (Windows' own fit setting, including its fill crop), then dimmed
   once at load, so it is present in the very first frame, sits where the real
-  wallpaper sits, and costs a single blit per frame while the overlay is open.
+  wallpaper sits, and is only copied where the frame actually changes.
 * They then animate (ease-in/ease-out) into a packed layout that satisfies, in
   priority order:
   1. every thumbnail is fully visible and nothing overlaps;
@@ -185,10 +185,13 @@ changes fade the new thumbnails in via the DWM thumbnail opacity.
 
 The background, wallpaper and left strip only change when the view or the hover
 state does, so they are painted once into cached bitmaps (the strip on its own,
-since it moves). An animation frame is therefore two blits of those layers plus
-the few moving thumbnail borders and titles (about 7 ms for a dozen windows on a
-3440x1440 display), and the window surface is published once per frame with a
-single `BitBlt` followed by `GdiFlush()` and `DwmFlush()`.
+since it moves). Each frame compares the current state with the last painted one
+and invalidates only the rectangles that differ: thumbnail borders and titles,
+the sliding strip, snapshot thumbnails. The cached layers are blitted through
+that clip, so an animation frame copies a few small bands instead of the whole
+screen. Painting goes straight into the window's DWM-managed surface (no extra
+full-screen buffer), followed by `GdiFlush()` and `DwmFlush()` to stay in sync
+with vsync.
 
 The opening animation also slides the **desktop strip in from the left edge**,
 with the live thumbnails inside it, and pushes the **taskbar** down off the
