@@ -54,8 +54,11 @@ DWM thumbnails**:
   lives on another virtual desktop, the desktop switch happens **instantly**
   just as the animation lands, so the thumbnails turn into the real windows
   with no separate desktop-slide transition in between.
-* **Esc**, **right-click** or clicking the background plays the reverse
-  animation and closes the overlay without changing focus.
+* **Esc** or **right-click** plays the reverse animation and closes the overlay
+  without changing focus. Clicking the **background** does the same, except
+  that it lands on the desktop being viewed: scroll to another desktop and
+  click its wallpaper, and the overlay closes onto that desktop (with the same
+  instant switch as a window click).
 
 ## Hot corner and tray
 

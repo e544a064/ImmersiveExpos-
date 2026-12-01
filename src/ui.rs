@@ -307,7 +307,12 @@ struct Anim {
 enum Request {
 	/// Close every overlay, flying the thumbnails back; `chosen` is the
 	/// thumbnail of this overlay to raise (and focus when the close finishes).
-	Exit { chosen: Option<usize> },
+	/// With `switch_to_view`, an empty-space click lands on the desktop being
+	/// viewed rather than staying on the one the overlay was opened on.
+	Exit {
+		chosen: Option<usize>,
+		switch_to_view: bool,
+	},
 	/// Dive into the desktop of a window clicked inside one of this overlay's
 	/// miniatures.
 	Dive { mini: usize, win: WinInfo },
@@ -461,8 +466,21 @@ impl Session {
 	fn handle(&mut self, source: usize, request: Request) {
 		match request {
 			Request::View(view) => self.show_view(view),
-			Request::Exit { chosen } => {
-				let target = self.apps[source].target_of(chosen);
+			Request::Exit {
+				chosen,
+				switch_to_view,
+			} => {
+				let mut target = self.apps[source].target_of(chosen);
+				if target.is_none() && switch_to_view {
+					let view = self.apps[source].view;
+					if view != self.apps[source].desktops.current {
+						target = Some(Activate {
+							hwnd: 0,
+							desktop: Some(view),
+							iconic: false,
+						});
+					}
+				}
 				self.begin_close(source, chosen, target, 0.85);
 			}
 			Request::Dive { mini, win } => self.dive(source, mini, win),
@@ -1613,6 +1631,11 @@ impl App {
 				self.desktops.switch_to(d);
 			}
 		}
+		// An empty-space close only changes desktop; there is no window to
+		// focus.
+		if t.hwnd == 0 {
+			return;
+		}
 		unsafe {
 			if t.iconic || IsIconic(t.hwnd) != 0 {
 				ShowWindowAsync(t.hwnd, SW_RESTORE);
@@ -2399,9 +2422,17 @@ impl App {
 			return;
 		}
 		if let Some(i) = self.hit_thumb(x, y) {
-			self.request = Some(Request::Exit { chosen: Some(i) });
+			self.request = Some(Request::Exit {
+				chosen: Some(i),
+				switch_to_view: false,
+			});
 		} else if !self.strip.contains(x, y) {
-			self.request = Some(Request::Exit { chosen: None });
+			// Clicking the wallpaper of the desktop being viewed means "go
+			// there and close", not "go back to where the overlay opened".
+			self.request = Some(Request::Exit {
+				chosen: None,
+				switch_to_view: true,
+			});
 		}
 	}
 
@@ -2422,7 +2453,12 @@ impl App {
 			return;
 		}
 		match vk {
-			VK_ESCAPE => self.request = Some(Request::Exit { chosen: None }),
+			VK_ESCAPE => {
+				self.request = Some(Request::Exit {
+					chosen: None,
+					switch_to_view: false,
+				})
+			}
 			VK_LEFT => {
 				let target = self.view.saturating_sub(1);
 				if target != self.view {
@@ -3181,7 +3217,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 			}
 			WM_RBUTTONDOWN => {
 				if !app.exit_started() && app.dive.is_none() {
-					app.request = Some(Request::Exit { chosen: None });
+					app.request = Some(Request::Exit {
+					chosen: None,
+					switch_to_view: false,
+				});
 				}
 				0
 			}
@@ -3199,7 +3238,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 			}
 			WM_CLOSE => {
 				if !app.exit_started() && app.dive.is_none() {
-					app.request = Some(Request::Exit { chosen: None });
+					app.request = Some(Request::Exit {
+					chosen: None,
+					switch_to_view: false,
+				});
 				}
 				0
 			}
