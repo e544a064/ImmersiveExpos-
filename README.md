@@ -18,6 +18,10 @@ DWM thumbnails**:
   left-hand strip, showing only the windows that live on that monitor. A window
   that straddles screens belongs to the one it covers most. Monitors keep their
   own DPI scaling, so a 5K portrait screen and a 1440p one both look right.
+* Windows **minimised into the notification area** are left out. Closing an app
+  to its tray icon drops its taskbar and virtual-desktop association, which is
+  how it is told apart from a normally minimised window; those are still shown,
+  the way Task View shows them.
 * Every preview uses the desktop's **wallpaper** — the main view and each
   left-hand miniature. Per-desktop wallpapers are used where Windows stores
   one, otherwise the current wallpaper. Each one is laid out exactly like the

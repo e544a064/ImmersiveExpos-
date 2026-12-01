@@ -280,6 +280,15 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
 	let (desktop, on_current) = ctx.desktops.classify(hwnd);
 
+	// A window minimised into the tray loses its taskbar button, and the
+	// virtual desktop manager then reports no desktop for it even though it is
+	// still iconic and visible. A normal minimise keeps the desktop, which is
+	// how a tray window is told apart from a regular minimised window.
+	if iconic && desktop.is_none() {
+		skip("minimised to tray", &class, &title, pid);
+		return 1;
+	}
+
 	// Windows cloaked on the desktop we are looking at are ghost windows (UWP
 	// suspended hosts and the like). Cloaked windows that belong to *another*
 	// desktop are exactly the ones we want to preview.
