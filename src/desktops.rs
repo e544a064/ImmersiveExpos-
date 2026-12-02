@@ -20,6 +20,13 @@ use crate::util::{from_wide, wide, GUID};
 const VD_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops";
 const VD_DESKTOPS_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops\\Desktops";
 
+const IID_APPLICATION_VIEW_COLLECTION: GUID = GUID {
+	d1: 0x1841_C6D7,
+	d2: 0x4F9D,
+	d3: 0x42C0,
+	d4: [0xAF, 0x41, 0x87, 0x47, 0x53, 0x8F, 0x10, 0xE5],
+};
+
 #[derive(Clone, Debug)]
 pub struct Desktop {
 	pub id: GUID,
@@ -75,6 +82,18 @@ impl Vdm {
 			None
 		}
 	}
+
+	/// Move a window to another desktop without switching to it.
+	pub fn move_window(&self, hwnd: HWND, desktop: &GUID) -> bool {
+		let hr = unsafe { (self.vtbl().MoveWindowToDesktop)(self.ptr, hwnd, desktop) };
+		if hr < 0 {
+			crate::ui::debug_log(&format!(
+				"move_window {hwnd} -> {} hr=0x{hr:08X}",
+				desktop.registry_string()
+			));
+		}
+		hr >= 0
+	}
 }
 
 impl Drop for Vdm {
@@ -91,6 +110,9 @@ impl Drop for Vdm {
 /// reverse animation and still hand over to the target desktop instantly.
 pub struct InstantSwitcher {
 	mgr: *mut c_void,
+	/// `IApplicationViewCollection`, used to move another process's window to
+	/// a desktop (the documented manager only accepts the caller's windows).
+	views: *mut c_void,
 	desktop_iid: GUID,
 	/// `IVirtualDesktop::GetId` is only known to be at this vtable slot on
 	/// Windows 11 (22621+); on Windows 10 the object is selected by index only.
@@ -146,95 +168,127 @@ impl InstantSwitcher {
 				&mgr_iid,
 				&mut mgr,
 			);
+			let mut views: *mut c_void = core::ptr::null_mut();
+			// The view-collection layout used for moving windows is the Windows
+			// 11 one; older builds keep using the documented manager (which
+			// only accepts the caller's own windows).
+			let views_hr = if build >= 22621 {
+				query_service(
+					shell,
+					&IID_APPLICATION_VIEW_COLLECTION,
+					&IID_APPLICATION_VIEW_COLLECTION,
+					&mut views,
+				)
+			} else {
+				-1
+			};
 			com_release(shell);
 			if hr < 0 || mgr.is_null() {
+				if !views.is_null() {
+					com_release(views);
+				}
 				return None;
+			}
+			if views_hr < 0 {
+				views = core::ptr::null_mut();
 			}
 
 			// Validate the vtable before ever calling a mutating method.
 			let count = manager_count(mgr);
 			if !(1..=512).contains(&count) {
 				com_release(mgr);
+				if !views.is_null() {
+					com_release(views);
+				}
 				return None;
 			}
 
 			crate::ui::debug_log(&format!(
-				"instant desktop switch available (build {build}, {count} desktops)"
+				"instant desktop switch available (build {build}, {count} desktops, move views={})",
+				!views.is_null()
 			));
 			Some(InstantSwitcher {
 				mgr,
+				views,
 				desktop_iid,
 				verify_guid: build >= 22621,
 			})
 		}
 	}
 
+	/// Find a desktop object by registry index, verifying its GUID when the
+	/// build exposes it. The returned reference must be released by the caller.
+	unsafe fn desktop_at(&self, index: usize, expected: &GUID) -> *mut c_void {
+		let mut array: *mut c_void = core::ptr::null_mut();
+		let get_desktops: unsafe extern "system" fn(
+			*mut c_void,
+			*mut *mut c_void,
+		) -> HRESULT = core::mem::transmute(com_slot(self.mgr, 7));
+		if get_desktops(self.mgr, &mut array) < 0 || array.is_null() {
+			return core::ptr::null_mut();
+		}
+
+		let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+			core::mem::transmute(com_slot(array, 3));
+		let mut count = 0i32;
+		let hr = get_count(array, &mut count);
+		if hr < 0 || count <= 0 {
+			com_release(array);
+			return core::ptr::null_mut();
+		}
+
+		let get_at: unsafe extern "system" fn(
+			*mut c_void,
+			i32,
+			*const GUID,
+			*mut *mut c_void,
+		) -> HRESULT = core::mem::transmute(com_slot(array, 4));
+
+		// Prefer the registry index, but do not trust it blindly: the internal
+		// order can differ from the registry snapshot if a desktop was created
+		// or removed elsewhere. Verify the object's GUID and, if needed,
+		// search the whole array for the right one.
+		let mut desktop: *mut c_void = core::ptr::null_mut();
+		if (
+			(index as i32) < count
+			&& get_at(array, index as i32, &self.desktop_iid, &mut desktop) < 0
+		) {
+			desktop = core::ptr::null_mut();
+		}
+		if self.verify_guid && !desktop.is_null() {
+			if let Some(id) = desktop_guid(desktop) {
+				if id != *expected {
+					com_release(desktop);
+					desktop = core::ptr::null_mut();
+				}
+			}
+		}
+		if self.verify_guid && desktop.is_null() {
+			for i in 0..count {
+				let mut candidate: *mut c_void = core::ptr::null_mut();
+				if (
+					get_at(array, i, &self.desktop_iid, &mut candidate) < 0
+					|| candidate.is_null()
+				) {
+					continue;
+				}
+				if desktop_guid(candidate) == Some(*expected) {
+					desktop = candidate;
+					break;
+				}
+				com_release(candidate);
+			}
+		}
+		com_release(array);
+		desktop
+	}
+
 	fn switch_to_index(&self, index: usize, expected: &GUID) -> bool {
 		unsafe {
-			let mut array: *mut c_void = core::ptr::null_mut();
-			let get_desktops: unsafe extern "system" fn(
-				*mut c_void,
-				*mut *mut c_void,
-			) -> HRESULT = core::mem::transmute(com_slot(self.mgr, 7));
-			if get_desktops(self.mgr, &mut array) < 0 || array.is_null() {
-				return false;
-			}
-
-			let get_count: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
-				core::mem::transmute(com_slot(array, 3));
-			let mut count = 0i32;
-			let hr = get_count(array, &mut count);
-			if hr < 0 || count <= 0 {
-				com_release(array);
-				return false;
-			}
-
-			let get_at: unsafe extern "system" fn(
-				*mut c_void,
-				i32,
-				*const GUID,
-				*mut *mut c_void,
-			) -> HRESULT = core::mem::transmute(com_slot(array, 4));
-
-			// Prefer the registry index, but do not trust it blindly: the internal
-			// order can differ from the registry snapshot if a desktop was created
-			// or removed elsewhere. Verify the object's GUID and, if needed,
-			// search the whole array for the right one.
-			let mut desktop: *mut c_void = core::ptr::null_mut();
-			if (
-				(index as i32) < count
-				&& get_at(array, index as i32, &self.desktop_iid, &mut desktop) < 0
-			) {
-				desktop = core::ptr::null_mut();
-			}
-			if self.verify_guid && !desktop.is_null() {
-				if let Some(id) = desktop_guid(desktop) {
-					if id != *expected {
-						com_release(desktop);
-						desktop = core::ptr::null_mut();
-					}
-				}
-			}
-			if self.verify_guid && desktop.is_null() {
-				for i in 0..count {
-					let mut candidate: *mut c_void = core::ptr::null_mut();
-					if get_at(array, i, &self.desktop_iid, &mut candidate) < 0
-						|| candidate.is_null()
-					{
-						continue;
-					}
-					if desktop_guid(candidate) == Some(*expected) {
-						desktop = candidate;
-						break;
-					}
-					com_release(candidate);
-				}
-			}
-			com_release(array);
+			let desktop = self.desktop_at(index, expected);
 			if desktop.is_null() {
 				return false;
 			}
-
 			let switch_desktop: unsafe extern "system" fn(
 				*mut c_void,
 				*mut c_void,
@@ -245,12 +299,55 @@ impl InstantSwitcher {
 		}
 	}
 
+	/// Move another process's window to a desktop through the internal
+	/// application-view collection. The documented `IVirtualDesktopManager`
+	/// refuses windows the caller does not own.
+	fn move_window(&self, index: usize, expected: &GUID, hwnd: HWND) -> bool {
+		if self.views.is_null() {
+			return false;
+		}
+		unsafe {
+			let desktop = self.desktop_at(index, expected);
+			if desktop.is_null() {
+				return false;
+			}
+			let mut view: *mut c_void = core::ptr::null_mut();
+			let get_view: unsafe extern "system" fn(
+				*mut c_void,
+				HWND,
+				*mut *mut c_void,
+			) -> HRESULT = core::mem::transmute(com_slot(self.views, 6));
+			let hr = get_view(self.views, hwnd, &mut view);
+			if hr < 0 || view.is_null() {
+				com_release(desktop);
+				crate::ui::debug_log(&format!(
+					"move view: GetViewForHwnd {hwnd} hr=0x{hr:08X}"
+				));
+				return false;
+			}
+			let move_view: unsafe extern "system" fn(
+				*mut c_void,
+				*mut c_void,
+				*mut c_void,
+			) -> HRESULT = core::mem::transmute(com_slot(self.mgr, 4));
+			let hr = move_view(self.mgr, view, desktop);
+			com_release(view);
+			com_release(desktop);
+			if hr < 0 {
+				crate::ui::debug_log(&format!(
+					"move view: MoveViewToDesktop {hwnd} hr=0x{hr:08X}"
+				));
+			}
+			hr >= 0
+		}
+	}
 }
 
 impl Drop for InstantSwitcher {
 	fn drop(&mut self) {
 		unsafe {
 			com_release(self.mgr);
+			com_release(self.views);
 		}
 	}
 }
@@ -384,6 +481,25 @@ impl Desktops {
 			}
 			None => (Some(self.current), true),
 		}
+	}
+
+	/// Move a window to another desktop without switching to it.
+	pub fn move_window(&self, hwnd: HWND, target: usize) -> bool {
+		let Some(desktop) = self.list.get(target) else {
+			return false;
+		};
+		let wanted = desktop.id;
+		// The documented manager only accepts windows owned by the caller, so
+		// use the shell's application-view collection for every other window.
+		if let Some(instant) = &self.instant {
+			if instant.move_window(target, &wanted, hwnd) {
+				return true;
+			}
+		}
+		self
+		. vdm
+		. as_ref()
+		. is_some_and(|vdm| vdm.move_window(hwnd, &wanted))
 	}
 
 	/// Switch the *actual* desktop to `target`, blocking until the shell has

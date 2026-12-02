@@ -47,6 +47,10 @@ DWM thumbnails**:
   miniature** of another desktop and the miniature **zooms up to fill the
   screen** while its window thumbnails fly to their real positions, then that
   desktop is switched to instantly and the window is focused in one go.
+* **Drag a thumbnail** from the main view onto a desktop card to move the
+  window to that desktop. Nothing navigates: the overlay stays on the same
+  view, the remaining windows re-pack, and the miniature previews update
+  immediately.
 * **Clicking a thumbnail** reverses the animation (the clicked thumbnail is
   raised above the other windows, which keep their normal stacking), then the
   app exits and the corresponding window is focused - switching virtual
@@ -296,9 +300,10 @@ quarter-size copy.
 * Windows may refuse foreground activation when the app is started from a
   background process; clicking a thumbnail always selects it, while keyboard
   shortcuts need the overlay to be focused (it is when launched normally).
-* Instant desktop switching relies on an internal shell COM interface. It is
-  version-gated and validated, with a keyboard-shortcut fallback, but a future
-  Windows update could still break it (the app then uses the fallback).
+* Instant desktop switching and moving a window to another desktop rely on
+  internal shell COM interfaces. They are version-gated and validated, with a
+  keyboard-shortcut fallback for switching, but a future Windows update could
+  still break them (the app then uses the fallback).
 * The tray icon needs the standard Windows Explorer shell. The hot corner polls
   the pointer every 16 ms: idle CPU is negligible, but it does wake the CPU
   often, which matters on battery.
@@ -306,8 +311,9 @@ quarter-size copy.
   centre, tile); span is treated as fill on a single monitor, and animated
   (slideshow) wallpapers are shown as a still. A desktop without its own
   wallpaper entry falls back to the current user wallpaper.
-* There is no desktop-creation UI or drag-and-drop; this is a switcher, not a
-  replacement for the shell's Task View.
+* There is no desktop-creation or desktop-reordering UI; dragging a window
+  only moves it to an existing desktop. ImmersiveExposé remains a switcher,
+  not a replacement for the shell's full Task View.
 
 ## Source map
 

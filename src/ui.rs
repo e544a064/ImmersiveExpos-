@@ -109,6 +109,18 @@ impl Drop for Thumb {
 	}
 }
 
+/// A main-view thumbnail picked up and dragged towards a desktop miniature.
+struct Drag {
+	thumb: usize,
+	/// Where the thumbnail was before it was picked up.
+	origin: Rect,
+	/// Press position, for the click/drag threshold.
+	start: (f64, f64),
+	active: bool,
+	/// Desktop currently under the pointer, when it is a valid target.
+	target: Option<usize>,
+}
+
 /// Off-screen copy of the whole overlay. Everything is painted here and then
 /// blitted to the window in a single operation, so a repaint can never expose a
 /// half-drawn frame (which looked like flicker, especially on hover changes).
@@ -185,6 +197,7 @@ struct StripKey {
 	current: usize,
 	hover_mini: Option<(usize, usize)>,
 	hover_card: Option<usize>,
+	drag_target: Option<usize>,
 	rev: u64,
 }
 
@@ -381,6 +394,8 @@ pub struct App {
 	hover_thumb: Option<usize>,
 	hover_mini: Option<(usize, usize)>,
 	hover_card: Option<usize>,
+	/// A thumbnail being dragged onto a desktop miniature.
+	drag: Option<Drag>,
 	/// A global action requested by this overlay's input, picked up by the
 	/// session after the message is dispatched.
 	request: Option<Request>,
@@ -1092,6 +1107,7 @@ impl App {
 			hover_thumb: None,
 			hover_mini: None,
 			hover_card: None,
+			drag: None,
 			request: None,
 			got_mouse_move: false,
 			duration_ms: settings.duration_ms.max(60.0),
@@ -1532,7 +1548,10 @@ impl App {
 		wallpaper.draw_mini(c.hdc, c.client(rect));
 	}
 
-	fn rebuild_view(&mut self, fade_in: bool, hold_ms: f64) {
+	/// Build the thumbnail list for the current view. `cur` starts at each
+	/// window's real rectangle; callers either animate from there or snap it to
+	/// the target.
+	fn build_thumbs(&mut self) -> (Vec<Rect>, Vec<Rect>) {
 		self.thumbs.clear();
 		self.hover_thumb = None;
 
@@ -1600,10 +1619,16 @@ impl App {
 			}
 			self.thumbs.push(t);
 		}
-		self.restack_thumbnails(None, if fade_in { 0 } else { 255 }, 0);
 
 		let from: Vec<Rect> = self.thumbs.iter().map(|t| t.start).collect();
 		let to: Vec<Rect> = self.thumbs.iter().map(|t| t.target).collect();
+		(from, to)
+	}
+
+	fn rebuild_view(&mut self, fade_in: bool, hold_ms: f64) {
+		let (from, to) = self.build_thumbs();
+		self.restack_thumbnails(None, if fade_in { 0 } else { 255 }, 0);
+
 		if fade_in {
 			// A view switch happens on an overlay that is already open: the
 			// strip and taskbar are where they belong, so do not slide them.
@@ -1624,6 +1649,21 @@ impl App {
 			taskbar_from: self.taskbar_height(),
 			progress: 0.0,
 		});
+		self.scene_rev = self.scene_rev.wrapping_add(1);
+		self.invalidate();
+	}
+
+	/// Re-pack the current view instantly, after a window has left it for
+	/// another desktop. No intro animation: the remaining thumbnails stay put.
+	fn relayout_view_now(&mut self) {
+		self.hover_mini = None;
+		self.hover_card = None;
+		let (_, to) = self.build_thumbs();
+		for (t, target) in self.thumbs.iter_mut().zip(to) {
+			t.cur = target;
+		}
+		self.restack_thumbnails(None, 255, 255);
+		self.anim = None;
 		self.scene_rev = self.scene_rev.wrapping_add(1);
 		self.invalidate();
 	}
@@ -1836,6 +1876,13 @@ impl App {
 	/// once a close animation has landed.
 	fn hide(&mut self) {
 		self.taskbar = None;
+		if self.drag.take().is_some() {
+			unsafe {
+				if GetCapture() == self.hwnd {
+					ReleaseCapture();
+				}
+			}
+		}
 		unsafe {
 			ShowWindow(self.hwnd, SW_HIDE);
 		}
@@ -2080,6 +2127,7 @@ impl App {
 			current: self.desktops.current,
 			hover_mini: self.hover_mini,
 			hover_card: self.hover_card,
+			drag_target: self.drag.as_ref().and_then(|d| d.target),
 			rev: self.scene_rev,
 		}
 	}
@@ -2470,7 +2518,13 @@ impl App {
 	fn update_cursor(&self) {
 		let hand =
 			self.hover_thumb.is_some() || self.hover_mini.is_some() || self.hover_card.is_some();
-		let id = if hand { IDC_HAND } else { IDC_ARROW };
+		let id = if self.drag.as_ref().is_some_and(|d| d.active) {
+			IDC_SIZEALL
+		} else if hand {
+			IDC_HAND
+		} else {
+			IDC_ARROW
+		};
 		unsafe {
 			SetCursor(LoadCursorW(0, make_int_resource(id)));
 		}
@@ -2482,6 +2536,11 @@ impl App {
 			return;
 		}
 		let (x, y) = self.mouse_pos(lparam);
+
+		if self.drag.is_some() {
+			self.update_drag(x, y);
+			return;
+		}
 
 		let mini = self.hit_mini(x, y);
 		let (hover_mini, hover_card) = match mini {
@@ -2537,10 +2596,34 @@ impl App {
 			return;
 		}
 		if let Some(i) = self.hit_thumb(x, y) {
-			self.request = Some(Request::Exit {
-				chosen: Some(i),
-				switch_to_view: false,
-			});
+			// A normal window can be picked up and dropped on a desktop
+			// miniature. Defer the click action until the button is released,
+			// so a press and drag do not close the overlay.
+			let draggable = !self.animating() && (
+				self
+				. thumbs
+				. get(i)
+				. is_some_and(|t| t.win.desktop.is_some())
+			);
+			if draggable {
+				let origin = self.thumbs[i].cur;
+				self.drag = Some(Drag {
+					thumb: i,
+					origin,
+					start: (x, y),
+					active: false,
+					target: None,
+				});
+				unsafe {
+					SetCapture(self.hwnd);
+				}
+				self.update_cursor();
+			} else {
+				self.request = Some(Request::Exit {
+					chosen: Some(i),
+					switch_to_view: false,
+				});
+			}
 		} else if !self.strip.contains(x, y) {
 			// Clicking the wallpaper of the desktop being viewed means "go
 			// there and close", not "go back to where the overlay opened".
@@ -2549,6 +2632,165 @@ impl App {
 				switch_to_view: true,
 			});
 		}
+	}
+
+	/// Distance in screen pixels before a press becomes a drag.
+	fn drag_threshold(&self) -> f64 {
+		4.0 * self.dpi / 96.0
+	}
+
+	/// The desktop under the pointer if dropping the dragged thumb there
+	/// would actually move it.
+	fn drop_target(&self, thumb: usize, x: f64, y: f64) -> Option<usize> {
+		let from = self.thumbs.get(thumb)?.win.desktop?;
+		let (desktop, _) = self.hit_mini(x, y)?;
+		(desktop != from).then_some(desktop)
+	}
+
+	/// A small proxy that follows the pointer, offset so the miniature under
+	/// the cursor is not covered.
+	fn drag_proxy(&self, origin: Rect, x: f64, y: f64) -> Rect {
+		let s = self.dpi / 96.0;
+		let k = (260.0 * s / origin.w().max(1.0)).min(1.0);
+		let r = Rect::from_xywh(
+			x + 18.0 * s,
+			y + 14.0 * s,
+			origin.w() * k,
+			origin.h() * k,
+		);
+		r.clamped_inside(self.screen)
+	}
+
+	fn update_drag(&mut self, x: f64, y: f64) {
+		let Some(mut drag) = self.drag.take() else {
+			return;
+		};
+		if !drag.active {
+			let (sx, sy) = drag.start;
+			let t = self.drag_threshold();
+			if (x - sx) * (x - sx) + (y - sy) * (y - sy) < t * t {
+				self.drag = Some(drag);
+				return;
+			}
+			drag.active = true;
+			self.hover_thumb = None;
+			self.hover_mini = None;
+			self.hover_card = None;
+			// Put the dragged thumbnail above all the others.
+			self.restack_thumbnails(Some(drag.thumb), 255, 255);
+		}
+		drag.target = self.drop_target(drag.thumb, x, y);
+		let proxy = self.drag_proxy(drag.origin, x, y);
+		if let Some(t) = self.thumbs.get_mut(drag.thumb) {
+			t.cur = proxy;
+			if let Some(h) = t.dwm {
+				thumbs::apply(h, self.to_client(proxy), 224);
+			}
+		}
+		self.drag = Some(drag);
+		self.update_cursor();
+		self.invalidate();
+	}
+
+	/// Drop the dragged thumbnail back where it came from.
+	fn restore_drag_visual(&mut self, drag: Drag) {
+		if let Some(t) = self.thumbs.get_mut(drag.thumb) {
+			t.cur = drag.origin;
+			if let Some(h) = t.dwm {
+				thumbs::apply(h, self.to_client(drag.origin), 255);
+			}
+		}
+		self.restack_thumbnails(None, 255, 255);
+		self.hover_thumb = None;
+		self.update_cursor();
+		self.invalidate();
+	}
+
+	fn abort_drag(&mut self) {
+		let Some(drag) = self.drag.take() else {
+			return;
+		};
+		unsafe {
+			ReleaseCapture();
+		}
+		if drag.active {
+			self.restore_drag_visual(drag);
+		} else {
+			self.invalidate();
+		}
+	}
+
+	fn on_capture_changed(&mut self) {
+		let Some(drag) = self.drag.take() else {
+			return;
+		};
+		if drag.active {
+			self.restore_drag_visual(drag);
+		}
+	}
+
+	fn on_lbutton_up(&mut self, lparam: LPARAM) {
+		let Some(drag) = self.drag.take() else {
+			return;
+		};
+		unsafe {
+			ReleaseCapture();
+		}
+		if !drag.active {
+			// A press without movement is still a click: close towards the
+			// window exactly as before.
+			if !self.exit_started() && self.dive.is_none() {
+				self.request = Some(Request::Exit {
+					chosen: Some(drag.thumb),
+					switch_to_view: false,
+				});
+			}
+			return;
+		}
+		let (x, y) = self.mouse_pos(lparam);
+		if let Some(target) = self.drop_target(drag.thumb, x, y) {
+			if self.move_thumb_to_desktop(drag.thumb, target) {
+				self.update_cursor();
+				return;
+			}
+		}
+		self.restore_drag_visual(drag);
+	}
+
+	/// Move the window behind `thumb` to `target` and update every view that
+	/// shows it. Returns false when the move was a no-op or failed.
+	fn move_thumb_to_desktop(&mut self, thumb: usize, target: usize) -> bool {
+		let Some(t) = self.thumbs.get(thumb) else {
+			return false;
+		};
+		let hwnd = t.win.hwnd;
+		let Some(from) = t.win.desktop else {
+			return false;
+		};
+		if from == target || target >= self.desktops.list.len() {
+			return false;
+		}
+		if !self.desktops.move_window(hwnd, target) {
+			debug_log(&format!(
+				"drag: could not move window {:#X} to desktop {target}",
+				hwnd
+			));
+			return false;
+		}
+		for w in &mut self.all {
+			if w.hwnd == hwnd {
+				w.desktop = Some(target);
+			}
+		}
+		debug_log(&format!(
+			"drag: moved window {:#X} from desktop {from} to {target}",
+			hwnd
+		));
+		// Register the minis first so the main thumbnails stay above them in
+		// the DWM stacking order.
+		self.rebuild_minis();
+		self.relayout_view_now();
+		true
 	}
 
 	fn on_wheel(&mut self, wparam: WPARAM) {
@@ -2565,6 +2807,12 @@ impl App {
 
 	fn on_key(&mut self, vk: WPARAM) {
 		if self.exit_started() || self.dive.is_some() {
+			return;
+		}
+		if self.drag.is_some() {
+			if vk == VK_ESCAPE {
+				self.abort_drag();
+			}
 			return;
 		}
 		match vk {
@@ -2723,13 +2971,19 @@ impl App {
 		}
 
 		let front = self.anim.as_ref().and_then(|a| a.chosen);
+		let drag = self.drag.as_ref().filter(|d| d.active).map(|d| d.thumb);
 		for i in 0..self.thumbs.len() {
-			if Some(i) != front {
+			if Some(i) != front && Some(i) != drag {
 				self.paint_thumb(&c, i);
 			}
 		}
 		if let Some(i) = front {
 			if i < self.thumbs.len() {
+				self.paint_thumb(&c, i);
+			}
+		}
+		if let Some(i) = drag {
+			if i < self.thumbs.len() && Some(i) != front {
 				self.paint_thumb(&c, i);
 			}
 		}
@@ -2784,6 +3038,7 @@ impl App {
 		for (di, m) in self.minis.iter().enumerate() {
 			let selected = m.desktop == self.view;
 			let hovered = self.hover_card == Some(di);
+			let drop = self.drag.as_ref().and_then(|d| d.target) == Some(di);
 			let count = self.win_count(m.desktop);
 
 			// Label: number badge, name, window count / current marker.
@@ -2796,7 +3051,7 @@ impl App {
 			c.fill_round(
 				badge,
 				4.0 * s,
-				if selected {
+				if selected || drop {
 					THEME.accent
 				} else if hovered {
 					THEME.badge
@@ -2823,7 +3078,7 @@ impl App {
 				self.fonts.small,
 				Rect::new(name_x, m.label.top, right - 86.0 * s, m.label.bottom),
 				&self.desktops.list[m.desktop].name,
-				if selected || hovered {
+				if selected || hovered || drop {
 					THEME.text
 				} else {
 					THEME.dim
@@ -2877,17 +3132,26 @@ impl App {
 					DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
 				);
 			}
-			let border = if selected {
+			let border = if drop || selected {
 				THEME.accent
 			} else if hovered {
 				THEME.dim
 			} else {
 				THEME.border
 			};
+			if drop {
+				c.stroke_round(m.card.inflate(3.5 * s), 7.0 * s, 3.0, THEME.accent);
+			}
 			c.stroke_round(
 				m.card.inflate(1.5 * s),
 				5.0 * s,
-				if selected { 2.0 } else { 1.0 },
+				if drop {
+					2.5
+				} else if selected {
+					2.0
+				} else {
+					1.0
+				},
 				border,
 			);
 		}
@@ -2902,6 +3166,7 @@ impl App {
 		for line in [
 			"Scroll or \u{2190} \u{2192}  switch desktop",
 			"Click a window to jump to it",
+			"Drag a window onto a desktop",
 			"Esc  close",
 		] {
 			c.text(
@@ -2969,24 +3234,35 @@ impl App {
 
 	fn paint_thumb(&self, c: &Canvas, i: usize) {
 		let t = &self.thumbs[i];
+		let dragging = (
+			self
+			. drag
+			. as_ref()
+			. is_some_and(|d| d.active && d.thumb == i)
+		);
 		if let Some(cap) = &t.capture {
 			// A snapshot cannot use DWM's opacity, so blend it by hand with
 			// the same alpha its live-window counterpart would use.
-			cap.draw_faded(c.hdc, c.client(t.cur), self.thumb_alpha(t.win.iconic));
+			let alpha = if dragging {
+				0.88
+			} else {
+				self.thumb_alpha(t.win.iconic)
+			};
+			cap.draw_faded(c.hdc, c.client(t.cur), alpha);
 		} else if t.dwm.is_none() {
 			self.paint_placeholder(c, t);
 		}
 
 		let s = self.dpi / 96.0;
 		let chosen = self.anim.as_ref().and_then(|a| a.chosen);
-		let hot = self.hover_thumb == Some(i) || chosen == Some(i);
+		let hot = self.hover_thumb == Some(i) || chosen == Some(i) || dragging;
 		if hot {
 			c.stroke_round(t.cur.inflate(2.5 * s), 9.0 * s, 2.0, THEME.accent);
 		} else if t.cur.w() > 8.0 * s {
 			c.stroke_round(t.cur.inflate(1.5 * s), 9.0 * s, 1.0, THEME.border);
 		}
 
-		if !self.exit_started() {
+		if !self.exit_started() && !dragging {
 			if let Some(lr) = self.label_rect(t) {
 				let mut x = lr.left + 1.0 * s;
 				let icon_size = 15.0 * s;
@@ -3332,8 +3608,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 				app.on_lbutton_down(lp);
 				0
 			}
+			WM_LBUTTONUP => {
+				app.on_lbutton_up(lp);
+				0
+			}
+			WM_CAPTURECHANGED => {
+				app.on_capture_changed();
+				0
+			}
 			WM_RBUTTONDOWN => {
-				if !app.exit_started() && app.dive.is_none() {
+				if app.drag.is_some() {
+					app.abort_drag();
+				} else if !app.exit_started() && app.dive.is_none() {
 					app.request = Some(Request::Exit {
 					chosen: None,
 					switch_to_view: false,

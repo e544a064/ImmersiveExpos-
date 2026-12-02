@@ -540,6 +540,7 @@ pub const KEYEVENTF_KEYUP: u32 = 0x0002;
 
 pub const IDC_ARROW: usize = 32512;
 pub const IDC_HAND: usize = 32649;
+pub const IDC_SIZEALL: usize = 32646;
 
 pub const DT_LEFT: u32 = 0x0000;
 pub const DT_RIGHT: u32 = 0x0002;
@@ -728,6 +729,9 @@ extern "system" {
 	pub fn GetClientRect(hwnd: HWND, r: *mut RECT) -> BOOL;
 	pub fn LoadCursorW(instance: HINSTANCE, name: *const u16) -> isize;
 	pub fn SetCursor(cursor: isize) -> isize;
+	pub fn SetCapture(hwnd: HWND) -> HWND;
+	pub fn ReleaseCapture() -> BOOL;
+	pub fn GetCapture() -> HWND;
 	pub fn SetFocus(hwnd: HWND) -> HWND;
 	pub fn GetConsoleWindow() -> HWND;
 	pub fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
