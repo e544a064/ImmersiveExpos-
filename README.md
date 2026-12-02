@@ -52,6 +52,10 @@ DWM thumbnails**:
   Nothing navigates: the overlay stays on the same view, the main view
   re-packs with an ease-in-out transition when the moved window enters or
   leaves it, and the miniature previews update immediately.
+* **Hover a window thumbnail** to reveal a close button in its title row
+  (titles now sit above the thumbnails). Clicking it closes that window
+  without leaving the overlay. If the app shows a confirmation dialog, the
+  overlay gets out of the way after a moment.
 * **Clicking a thumbnail** reverses the animation (the clicked thumbnail is
   raised above the other windows, which keep their normal stacking), then the
   app exits and the corresponding window is focused - switching virtual

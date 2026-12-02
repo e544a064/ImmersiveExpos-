@@ -45,7 +45,7 @@ pub fn geometry(screen: Rect, dpi: f64, strip_w: f64) -> Geometry {
 	);
 	let container = Rect::new(
 		screen.left + strip_w + s(36.0),
-		screen.top + s(58.0),
+		screen.top + s(80.0),
 		screen.right - s(30.0),
 		screen.bottom - s(30.0),
 	);
@@ -108,6 +108,17 @@ impl Drop for Thumb {
 		}
 	}
 }
+
+/// A window asked to close via its thumbnail; the overlay polls until it
+/// really disappears (or a prompt has had time to appear).
+#[derive(Clone, Copy)]
+struct PendingClose {
+	hwnd: HWND,
+	desktop: Option<usize>,
+	started: Instant,
+}
+
+const CLOSE_TIMER: usize = 1;
 
 /// Where a drag started: a window in the main view, or a window inside one of
 /// the desktop miniatures.
@@ -405,6 +416,8 @@ pub struct App {
 	desktops: Desktops,
 	all: Vec<WinInfo>,
 	view: usize,
+	/// True when GDI+ was started (used for the antialiased close button).
+	gdiplus: bool,
 	thumbs: Vec<Thumb>,
 	minis: Vec<DesktopMini>,
 	anim: Option<Anim>,
@@ -414,6 +427,8 @@ pub struct App {
 	hover_card: Option<usize>,
 	/// A thumbnail being dragged onto a desktop miniature.
 	drag: Option<Drag>,
+	/// Windows that were asked to close and are being polled for completion.
+	pending_close: Vec<PendingClose>,
 	/// A global action requested by this overlay's input, picked up by the
 	/// session after the message is dispatched.
 	request: Option<Request>,
@@ -836,6 +851,14 @@ fn gate_cancelled(gate: &Option<Gate>) -> bool {
 	gate.as_ref().is_some_and(|g| !(g.still_inside)())
 }
 
+/// Convert a COLORREF (0x00BBGGRR) to a GDI+ ARGB value.
+fn argb(color: u32) -> u32 {
+	0xFF00_0000
+	| ((color & 0x0000_00FF) << 16)
+	| (color & 0x0000_FF00)
+	| ((color >> 16) & 0x0000_00FF)
+}
+
 /// Opacity used by the DWM thumbnails' view-switch fade. The initial slide-in
 /// keeps live windows opaque because they have a real window to travel from.
 fn fade_alpha(fade_in: bool, t: f64) -> f64 {
@@ -1124,6 +1147,7 @@ impl App {
 			desktops,
 			all: windows,
 			view,
+			gdiplus: can_load_wallpaper,
 			thumbs: Vec::new(),
 			minis: Vec::new(),
 			anim: None,
@@ -1132,6 +1156,7 @@ impl App {
 			hover_mini: None,
 			hover_card: None,
 			drag: None,
+			pending_close: Vec::new(),
 			request: None,
 			got_mouse_move: false,
 			duration_ms: settings.duration_ms.max(60.0),
@@ -1484,10 +1509,12 @@ impl App {
 			1.0
 		} * (self.screen.h() + 80.0 * self.dpi / 96.0);
 		let leave_from: Vec<Rect> = self.thumbs.iter().map(|t| t.cur).collect();
-		let leave_to: Vec<Rect> = leave_from
+		let leave_to: Vec<Rect> = (
+			leave_from
 			. iter()
 			. map(|r| r.translate(0.0, travel))
-			. collect();
+			. collect()
+		);
 
 		self.dive = Some(Dive {
 			start_at: start,
@@ -1685,18 +1712,20 @@ impl App {
 		self.hover_card = None;
 		let old: Vec<(HWND, Rect)> = self.thumbs.iter().map(|t| (t.win.hwnd, t.cur)).collect();
 		let (_, to) = self.build_thumbs();
-		let from: Vec<Rect> = self
-		. thumbs
-		. iter()
-		. map(|t| {
-			old
+		let from: Vec<Rect> = (
+			self
+			. thumbs
 			. iter()
-			. find(|(h, _)| *h == t.win.hwnd)
-			. map(|(_, r)| *r)
-			. or_else(|| seed.filter(|(h, _)| *h == t.win.hwnd).map(|(_, r)| r))
-			.unwrap_or(t.target)
-		})
-		. collect();
+			. map(|t| {
+				old
+				. iter()
+				. find(|(h, _)| *h == t.win.hwnd)
+				. map(|(_, r)| *r)
+				. or_else(|| seed.filter(|(h, _)| *h == t.win.hwnd).map(|(_, r)| r))
+				. unwrap_or(t.target)
+			})
+			. collect()
+		);
 		for (t, r) in self.thumbs.iter_mut().zip(from.iter().copied()) {
 			t.cur = r;
 		}
@@ -1854,10 +1883,12 @@ impl App {
 			1.0
 		} * (self.screen.h() + 80.0 * self.dpi / 96.0);
 		let leave_from: Vec<Rect> = self.thumbs.iter().map(|t| t.cur).collect();
-		let leave_to: Vec<Rect> = leave_from
+		let leave_to: Vec<Rect> = (
+			leave_from
 			. iter()
 			. map(|r| r.translate(0.0, travel))
-			. collect();
+			. collect()
+		);
 
 		// The target desktop's windows on this monitor enter from the edge the
 		// current ones are leaving towards the other side of, so the two sheets
@@ -1926,6 +1957,12 @@ impl App {
 	/// once a close animation has landed.
 	fn hide(&mut self) {
 		self.taskbar = None;
+		if !self.pending_close.is_empty() {
+			self.pending_close.clear();
+			unsafe {
+				KillTimer(self.hwnd, CLOSE_TIMER);
+			}
+		}
 		if let Some(drag) = self.drag.take() {
 			if let Some(h) = drag.proxy_handle {
 				thumbs::unregister(h);
@@ -2483,10 +2520,11 @@ impl App {
 			}
 		}
 		if self.painted.hover_thumb != self.hover_thumb {
-			for i in [self.painted.hover_thumb, self.hover_thumb]
+			for i in (
+				[self.painted.hover_thumb, self.hover_thumb]
 				. into_iter()
 				. flatten()
-			{
+			) {
 				if let Some(t) = self.thumbs.get(i) {
 					rects.extend(self.chrome_rects(i, t.cur));
 				}
@@ -2570,12 +2608,35 @@ impl App {
 		if cur.w() < 70.0 * s {
 			return None;
 		}
-		let top = cur.bottom + 4.0 * s;
-		let h = 18.0 * s;
-		if top + h > self.screen.bottom {
+		let h = 22.0 * s;
+		let top = cur.top - h;
+		// Keep the title row clear of the overlay header.
+		if top < self.screen.top + 54.0 * s {
 			return None;
 		}
-		Some(Rect::new(cur.left, top, cur.right, top + h))
+		Some(Rect::new(cur.left, top, cur.right, cur.top))
+	}
+
+	/// Close button in the title row, at the thumbnail's top-right.
+	fn close_button_rect(&self, i: usize) -> Option<Rect> {
+		let t = self.thumbs.get(i)?;
+		let lr = self.label_rect_at(t, t.cur)?;
+		let s = self.dpi / 96.0;
+		let d = 18.0 * s;
+		Some(Rect::from_xywh(
+			lr.right - d,
+			lr.top + (lr.h() - d) * 0.5,
+			d,
+			d,
+		))
+	}
+
+	fn close_button_visible(&self, i: usize) -> bool {
+		self.hover_thumb == Some(i)
+		&& !self.exit_started()
+		&& self.dive.is_none()
+		&& self.drag.is_none()
+		&& !self.animating()
 	}
 
 	fn hit_thumb(&self, x: f64, y: f64) -> Option<usize> {
@@ -2656,15 +2717,29 @@ impl App {
 			self.view
 		));
 
+		// The close button lives in the hovered window's title row. Check it
+		// before the normal thumbnail press/drag handling.
+		if let Some(i) = self.hover_thumb {
+			if self.close_button_visible(i) {
+				if let Some(btn) = self.close_button_rect(i) {
+					if btn.inflate(2.0 * self.dpi / 96.0).contains(x, y) {
+						self.close_thumb(i);
+						return;
+					}
+				}
+			}
+		}
+
 		// A window inside a desktop miniature: either pick it up for a move, or
 		// (on a plain click) dive into that desktop and jump to the window.
 		if let Some((d, Some(t))) = self.hit_mini(x, y) {
-			let draggable = !self.animating()
-				&& self
+			let draggable = !self.animating() && (
+				self
 				. minis
 				. get(d)
 				. and_then(|m| m.thumbs.get(t))
-				. is_some_and(|mt| mt.win.desktop.is_some());
+				. is_some_and(|mt| mt.win.desktop.is_some())
+			);
 			if draggable {
 				let origin = self.minis[d].thumbs[t].rect.translate(self.strip_dx, 0.0);
 				self.drag = Some(Drag {
@@ -2820,11 +2895,12 @@ impl App {
 				}
 			}
 			DragSource::Mini { desktop, thumb } => {
-				let Some(mini) = self
-				. minis
-				. get(desktop)
-				. and_then(|m| m.thumbs.get(thumb))
-				else {
+				let Some(mini) = (
+					self
+					. minis
+					. get(desktop)
+					. and_then(|m| m.thumbs.get(thumb))
+				) else {
 					self.drag = Some(drag);
 					return;
 				};
@@ -2883,6 +2959,103 @@ impl App {
 		}
 	}
 
+	/// A close button was clicked: ask the window to close and poll until it
+	/// actually disappears. Some apps show a confirmation dialog; if the window
+	/// is still there after a second, the overlay gets out of the way so the
+	/// dialog is visible.
+	fn close_thumb(&mut self, i: usize) {
+		let Some(t) = self.thumbs.get(i) else {
+			return;
+		};
+		let hwnd = t.win.hwnd;
+		let desktop = t.win.desktop;
+		if self.pending_close.iter().any(|p| p.hwnd == hwnd) {
+			return;
+		}
+		unsafe {
+			PostMessageW(hwnd, WM_CLOSE, 0, 0);
+			SetTimer(self.hwnd, CLOSE_TIMER, 50, 0);
+		}
+		self.pending_close.push(PendingClose {
+			hwnd,
+			desktop,
+			started: Instant::now(),
+		});
+		debug_log(&format!("close requested for window {hwnd}"));
+		self.invalidate();
+	}
+
+	fn on_timer(&mut self, id: usize) {
+		if id != CLOSE_TIMER {
+			return;
+		}
+		if self.exit_started() || self.dive.is_some() {
+			self.pending_close.clear();
+			unsafe {
+				KillTimer(self.hwnd, CLOSE_TIMER);
+			}
+			return;
+		}
+		if self.animating() || self.drag.is_some() {
+			return;
+		}
+		if self.pending_close.is_empty() {
+			unsafe {
+				KillTimer(self.hwnd, CLOSE_TIMER);
+			}
+			return;
+		}
+
+		let now = Instant::now();
+		let pending = core::mem::take(&mut self.pending_close);
+		let mut keep = Vec::new();
+		let mut gone = Vec::new();
+		let mut timed_out = false;
+		for p in pending {
+			let alive = unsafe { IsWindow(p.hwnd) != 0 && IsWindowVisible(p.hwnd) != 0 };
+			if !alive {
+				gone.push(p);
+			} else if now.saturating_duration_since(p.started) >= Duration::from_secs(1) {
+				timed_out = true;
+			} else {
+				keep.push(p);
+			}
+		}
+		self.pending_close = keep;
+
+		if !gone.is_empty() {
+			for p in &gone {
+				self.all.retain(|w| w.hwnd != p.hwnd);
+			}
+			self.rebuild_minis();
+			let affects_view = (
+				gone
+				. iter()
+				. any(|p| p.desktop.is_none() || p.desktop == Some(self.view))
+			);
+			if affects_view {
+				self.relayout_view(None);
+			} else {
+				self.scene_rev = self.scene_rev.wrapping_add(1);
+				self.invalidate();
+			}
+		}
+		if timed_out {
+			self.pending_close.clear();
+			if !self.exit_started() && self.dive.is_none() {
+				self.request = Some(Request::Exit {
+					chosen: None,
+					switch_to_view: false,
+				});
+			}
+		}
+		if self.pending_close.is_empty() {
+			unsafe {
+				KillTimer(self.hwnd, CLOSE_TIMER);
+			}
+		}
+	}
+
 	fn on_lbutton_up(&mut self, lparam: LPARAM) {
 		let Some(mut drag) = self.drag.take() else {
 			return;
@@ -2907,10 +3080,12 @@ impl App {
 					}
 				}
 				DragSource::Mini { desktop, thumb } => {
-					if let Some(win) = self
-					. minis
-					. get(desktop)
-					. and_then(|m| m.thumbs.get(thumb))
+					if let Some(win) = (
+						self
+						. minis
+						. get(desktop)
+						. and_then(|m| m.thumbs.get(thumb))
+					)
 					{
 						self.request = Some(Request::Dive {
 							mini: desktop,
@@ -3065,8 +3240,10 @@ impl App {
 		// the surface in between, which reads as a flicker. Compose the swept
 		// band (wallpaper + strip at its new place) offscreen instead and put
 		// it up with a single blit.
-		let strip_dirty = self.painted.strip != Some(self.strip_key())
-			|| (self.painted.strip_dx - self.strip_dx).abs() > 0.01;
+		let strip_dirty = (
+			self.painted.strip != Some(self.strip_key())
+			|| (self.painted.strip_dx - self.strip_dx).abs() > 0.01
+		);
 		let old_strip = self.strip_rect_at(self.painted.strip_dx);
 		let new_strip = self.strip_rect_at(self.strip_dx);
 		let band = Rect::new(
@@ -3431,11 +3608,12 @@ impl App {
 		let DragSource::Mini { desktop, thumb } = drag.source else {
 			return;
 		};
-		let Some(mini) = self
-		. minis
-		. get(desktop)
-		. and_then(|m| m.thumbs.get(thumb))
-		else {
+		let Some(mini) = (
+			self
+			. minis
+			. get(desktop)
+			. and_then(|m| m.thumbs.get(thumb))
+		) else {
 			return;
 		};
 		let r = c.client(drag.proxy);
@@ -3444,6 +3622,67 @@ impl App {
 		}
 		let s = self.dpi / 96.0;
 		c.stroke_round(r.inflate(2.5 * s), 9.0 * s, 2.0, THEME.accent);
+	}
+
+	/// Draw the hovered thumbnail's close button. GDI+ gives a clean,
+	/// antialiased circle and cross; the GDI path is only a fallback.
+	fn paint_close_button(&self, c: &Canvas, btn: Rect) {
+		let s = self.dpi / 96.0;
+		let r = c.client(btn);
+		if self.gdiplus {
+			unsafe {
+				let mut graphics: *mut core::ffi::c_void = core::ptr::null_mut();
+				if GdipCreateFromHDC(c.hdc, &mut graphics) == 0 && !graphics.is_null() {
+					GdipSetSmoothingMode(graphics, 4);
+					GdipSetPixelOffsetMode(graphics, 4);
+
+					let mut brush: *mut core::ffi::c_void = core::ptr::null_mut();
+					let mut pen: *mut core::ffi::c_void = core::ptr::null_mut();
+					let fill_ok = GdipCreateSolidFill(argb(THEME.close_bg), &mut brush) == 0
+						&& !brush.is_null();
+					let pen_ok = GdipCreatePen1(
+						argb(THEME.close_fg),
+						(1.5 * s) as f32,
+						2, // UnitPixel
+						&mut pen,
+					) == 0 && !pen.is_null();
+					if fill_ok && pen_ok {
+						GdipFillEllipse(
+							graphics,
+							brush,
+							r.left as f32,
+							r.top as f32,
+							r.w() as f32,
+							r.h() as f32,
+						);
+						GdipSetPenStartCap(pen, 2); // LineCapRound
+						GdipSetPenEndCap(pen, 2);
+						let cx = ((r.left + r.right) * 0.5) as f32;
+						let cy = ((r.top + r.bottom) * 0.5) as f32;
+						let half = (r.w() * 0.5 - 4.0 * s) as f32;
+						GdipDrawLine(graphics, pen, cx - half, cy - half, cx + half, cy + half);
+						GdipDrawLine(graphics, pen, cx + half, cy - half, cx - half, cy + half);
+					}
+					if !brush.is_null() {
+						GdipDeleteBrush(brush);
+					}
+					if !pen.is_null() {
+						GdipDeletePen(pen);
+					}
+					GdipDeleteGraphics(graphics);
+					if fill_ok && pen_ok {
+						return;
+					}
+				}
+			}
+		}
+
+		c.fill_round(btn, btn.w() * 0.5, THEME.close_bg);
+		let cx = btn.center().0;
+		let cy = btn.center().1;
+		let half = btn.w() * 0.5 - 4.0 * s;
+		c.line(cx - half, cy - half, cx + half, cy + half, 1.6 * s, THEME.close_fg);
+		c.line(cx + half, cy - half, cx - half, cy + half, 1.6 * s, THEME.close_fg);
 	}
 
 	fn paint_thumb(&self, c: &Canvas, i: usize) {
@@ -3481,7 +3720,9 @@ impl App {
 			if let Some(lr) = self.label_rect(t) {
 				let mut x = lr.left + 1.0 * s;
 				let icon_size = 15.0 * s;
-				if t.win.icon != 0 && lr.w() > 90.0 * s {
+				let close_zone = 24.0 * s;
+				let text_right = (lr.right - close_zone).max(x);
+				if t.win.icon != 0 && text_right - x > 60.0 * s {
 					c.icon(
 						t.win.icon,
 						Rect::from_xywh(
@@ -3495,11 +3736,16 @@ impl App {
 				}
 				c.text_shadow(
 					self.fonts.small,
-					Rect::new(x, lr.top, lr.right, lr.bottom),
+					Rect::new(x, lr.top, text_right, lr.bottom),
 					&t.win.title,
 					if hot { THEME.text } else { THEME.dim },
 					DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
 				);
+				if self.close_button_visible(i) {
+					if let Some(btn) = self.close_button_rect(i) {
+						self.paint_close_button(c, btn);
+					}
+				}
 			}
 		}
 	}
@@ -3829,6 +4075,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 			}
 			WM_CAPTURECHANGED => {
 				app.on_capture_changed();
+				0
+			}
+			WM_TIMER => {
+				app.on_timer(wp);
 				0
 			}
 			WM_RBUTTONDOWN => {

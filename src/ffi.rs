@@ -1,4 +1,4 @@
-//! Minimal hand-written Win32 bindings. Only what this application needs, so
+﻿//! Minimal hand-written Win32 bindings. Only what this application needs, so
 //! the program has no third party dependencies and builds into one portable exe.
 #![allow(non_snake_case, non_upper_case_globals, dead_code, clippy::all)]
 
@@ -827,6 +827,8 @@ extern "system" {
 	) -> BOOL;
 	pub fn SetStretchBltMode(hdc: HDC, mode: i32) -> i32;
 	pub fn SetBrushOrgEx(hdc: HDC, x: i32, y: i32, prev: *mut POINT) -> BOOL;
+	pub fn MoveToEx(hdc: HDC, x: i32, y: i32, prev: *mut POINT) -> BOOL;
+	pub fn LineTo(hdc: HDC, x: i32, y: i32) -> BOOL;
 	pub fn GetPixel(hdc: HDC, x: i32, y: i32) -> u32;
 }
 
@@ -847,6 +849,43 @@ extern "system" {
 		h_src: i32,
 		blend: BLENDFUNCTION,
 	) -> BOOL;
+}
+
+// A few GDI+ calls for the antialiased close button. GDI+ is already started
+// by the wallpaper loader; these only draw into the existing overlay DC.
+#[link(name = "gdiplus")]
+extern "system" {
+	pub fn GdipCreateFromHDC(hdc: HDC, graphics: *mut *mut c_void) -> i32;
+	pub fn GdipDeleteGraphics(graphics: *mut c_void) -> i32;
+	pub fn GdipSetSmoothingMode(graphics: *mut c_void, mode: i32) -> i32;
+	pub fn GdipSetPixelOffsetMode(graphics: *mut c_void, mode: i32) -> i32;
+	pub fn GdipCreateSolidFill(color: u32, brush: *mut *mut c_void) -> i32;
+	pub fn GdipDeleteBrush(brush: *mut c_void) -> i32;
+	pub fn GdipFillEllipse(
+		graphics: *mut c_void,
+		brush: *mut c_void,
+		x: f32,
+		y: f32,
+		width: f32,
+		height: f32,
+	) -> i32;
+	pub fn GdipCreatePen1(
+		color: u32,
+		width: f32,
+		unit: i32,
+		pen: *mut *mut c_void,
+	) -> i32;
+	pub fn GdipDeletePen(pen: *mut c_void) -> i32;
+	pub fn GdipSetPenStartCap(pen: *mut c_void, cap: i32) -> i32;
+	pub fn GdipSetPenEndCap(pen: *mut c_void, cap: i32) -> i32;
+	pub fn GdipDrawLine(
+		graphics: *mut c_void,
+		pen: *mut c_void,
+		x1: f32,
+		y1: f32,
+		x2: f32,
+		y2: f32,
+	) -> i32;
 }
 
 #[link(name = "dwmapi")]

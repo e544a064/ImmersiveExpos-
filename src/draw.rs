@@ -15,6 +15,8 @@ pub struct Theme {
 	pub badge: u32,
 	pub card: u32,
 	pub border: u32,
+	pub close_bg: u32,
+	pub close_fg: u32,
 }
 
 pub const THEME: Theme = Theme {
@@ -29,6 +31,8 @@ pub const THEME: Theme = Theme {
 	badge: rgb(30, 30, 39),
 	card: rgb(26, 26, 34),
 	border: rgb(58, 58, 72),
+	close_bg: rgb(214, 224, 240),
+	close_fg: rgb(34, 50, 78),
 };
 
 /// Font handles used across the UI. All sizes are in logical (96 dpi) pixels and
@@ -182,6 +186,26 @@ impl Canvas {
 
 	pub fn hline(&self, x1: f64, x2: f64, y: f64, color: u32) {
 		self.fill(Rect::new(x1, y, x2, y + 1.0), color);
+	}
+
+	/// One straight stroke, in screen coordinates. Used for the close cross.
+	pub fn line(&self, x1: f64, y1: f64, x2: f64, y2: f64, width: f64, color: u32) {
+		let (x1, y1) = (
+			self.px(x1 - self.origin.0),
+			self.px(y1 - self.origin.1),
+		);
+		let (x2, y2) = (
+			self.px(x2 - self.origin.0),
+			self.px(y2 - self.origin.1),
+		);
+		unsafe {
+			let pen = CreatePen(0, self.px(width).max(1), color);
+			let old = SelectObject(self.hdc, pen);
+			MoveToEx(self.hdc, x1, y1, core::ptr::null_mut());
+			LineTo(self.hdc, x2, y2);
+			SelectObject(self.hdc, old);
+			DeleteObject(pen);
+		}
 	}
 
 	pub fn text(&self, font: HFONT, r: Rect, text: &str, color: u32, flags: u32) {
