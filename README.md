@@ -191,7 +191,12 @@ Positions are interpolated with a cubic ease-in-out. The intro starts from the
 windows' real rectangles (with an optional short hold so you can see that
 starting state); the reverse animation returns every thumbnail to its window's
 rectangle, so hiding the overlay at the end is seamless. Cross-desktop view
-changes fade the new thumbnails in via the DWM thumbnail opacity.
+changes fade the new thumbnails in via the DWM thumbnail opacity. Minimised
+windows are faded in separately: during the opening slide they start fully
+transparent and reach full opacity as the animation lands, instead of popping
+into existence at their restored position. A view switch fades them with the
+other thumbnails. Where DWM cannot supply a thumbnail, the `PrintWindow`
+snapshot is alpha-blended by hand with the same curve.
 
 The background, wallpaper and left strip only change when the view or the hover
 state does, so they are painted once into cached bitmaps (the strip on its own,
@@ -284,9 +289,9 @@ quarter-size copy.
 * The stacking order of DWM thumbnails follows the order in which they were
   registered, which is used to reproduce the real z-order and to raise the
   clicked thumbnail.
-* Minimised windows have no live DWM thumbnail; a `PrintWindow` snapshot is used
-  when one can be captured, otherwise a placeholder card with the app icon is
-  shown.
+* Minimised windows use a `PrintWindow` snapshot when one can be captured;
+  otherwise a DWM thumbnail is tried, and if that is unavailable too a
+  placeholder card with the app icon is shown.
 * Windows "pinned to all desktops" appear on every desktop view.
 * Windows may refuse foreground activation when the app is started from a
   background process; clicking a thumbnail always selects it, while keyboard

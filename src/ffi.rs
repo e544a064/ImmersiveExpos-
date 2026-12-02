@@ -93,6 +93,15 @@ pub struct MSG {
 
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
+pub struct BLENDFUNCTION {
+	pub blend_op: u8,
+	pub blend_flags: u8,
+	pub source_constant_alpha: u8,
+	pub alpha_format: u8,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
 pub struct PAINTSTRUCT {
 	pub hdc: HDC,
 	pub fErase: BOOL,
@@ -815,6 +824,25 @@ extern "system" {
 	pub fn SetStretchBltMode(hdc: HDC, mode: i32) -> i32;
 	pub fn SetBrushOrgEx(hdc: HDC, x: i32, y: i32, prev: *mut POINT) -> BOOL;
 	pub fn GetPixel(hdc: HDC, x: i32, y: i32) -> u32;
+}
+
+// Constant-alpha blend (msimg32.dll), used to fade captured (minimised)
+// windows in instead of letting them pop into the overlay.
+#[link(name = "msimg32")]
+extern "system" {
+	pub fn AlphaBlend(
+		hdc_dst: HDC,
+		x_dst: i32,
+		y_dst: i32,
+		w_dst: i32,
+		h_dst: i32,
+		hdc_src: HDC,
+		x_src: i32,
+		y_src: i32,
+		w_src: i32,
+		h_src: i32,
+		blend: BLENDFUNCTION,
+	) -> BOOL;
 }
 
 #[link(name = "dwmapi")]

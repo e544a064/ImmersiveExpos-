@@ -162,6 +162,8 @@ struct Painted {
 	thumbs: Vec<Rect>,
 	dive: Vec<Rect>,
 	hover_thumb: Option<usize>,
+	/// Opacity used for minimised thumbnails in the last frame.
+	alpha: f64,
 }
 
 impl Drop for Scene {
@@ -799,6 +801,42 @@ pub enum Open {
 
 fn gate_cancelled(gate: &Option<Gate>) -> bool {
 	gate.as_ref().is_some_and(|g| !(g.still_inside)())
+}
+
+/// Opacity used by the DWM thumbnails' view-switch fade. The initial slide-in
+/// keeps live windows opaque because they have a real window to travel from.
+fn fade_alpha(fade_in: bool, t: f64) -> f64 {
+	if fade_in {
+		(t / 0.3).clamp(0.0, 1.0)
+	} else {
+		1.0
+	}
+}
+
+/// Opacity of a minimised window's thumbnail.
+///
+/// Unlike a live window, a minimised window has nothing on the real desktop to
+/// slide in from: the thumbnail appears at its restored position out of nowhere.
+/// During the opening slide it therefore starts fully transparent and fades in
+/// over the animation, instead of popping into view at full strength. A view
+/// switch follows the DWM fade, and the reverse animation stays opaque.
+fn minimized_alpha(opening_slide: bool, fade_in: bool, t: f64) -> f64 {
+	if opening_slide {
+		t.clamp(0.0, 1.0)
+	} else {
+		fade_alpha(fade_in, t)
+	}
+}
+
+/// Opacity of one thumbnail. Minimised windows follow the snapshot curve;
+/// ordinary windows are opaque during the opening slide and use the DWM fade
+/// only when switching views.
+fn anim_alpha(kind: Kind, fade_in: bool, t: f64, iconic: bool) -> f64 {
+	if iconic {
+		minimized_alpha(kind == Kind::Intro && !fade_in, fade_in, t)
+	} else {
+		fade_alpha(fade_in, t)
+	}
 }
 
 pub fn run(settings: Settings, gate: Option<Gate>) -> Result<Open, String> {
@@ -1556,13 +1594,13 @@ impl App {
 				capture: None,
 			};
 			if w.iconic {
-				// DWM does not render a live thumbnail for minimised windows,
-				// so use a snapshot instead.
+				// DWM does not always render a live thumbnail for minimised
+				// windows, so keep a snapshot as a fallback.
 				t.capture = Capture::grab(w.hwnd);
 			}
 			self.thumbs.push(t);
 		}
-		self.restack_thumbnails(None, if fade_in { 0 } else { 255 });
+		self.restack_thumbnails(None, if fade_in { 0 } else { 255 }, 0);
 
 		let from: Vec<Rect> = self.thumbs.iter().map(|t| t.start).collect();
 		let to: Vec<Rect> = self.thumbs.iter().map(|t| t.target).collect();
@@ -1650,7 +1688,7 @@ impl App {
 
 		// Put the chosen thumbnail on top for the reverse animation, while the
 		// taskbar keeps its real place in the stack.
-		self.restack_thumbnails(chosen, 255);
+		self.restack_thumbnails(chosen, 255, 255);
 
 		let from: Vec<Rect> = self.thumbs.iter().map(|t| t.cur).collect();
 		let to: Vec<Rect> = self.thumbs.iter().map(|t| t.start).collect();
@@ -1835,11 +1873,6 @@ impl App {
 		};
 		anim.progress = t;
 		let e = ease_in_out(t);
-		let fade = if anim.fade_in {
-			(t / 0.3).clamp(0.0, 1.0)
-		} else {
-			1.0
-		};
 
 		if anim.slide {
 			match anim.kind {
@@ -1859,10 +1892,10 @@ impl App {
 			let from = anim.from.get(i).copied().unwrap_or(th.target);
 			let to = anim.to.get(i).copied().unwrap_or(th.target);
 			th.cur = Rect::lerp(from, to, e);
-			// Keep every thumbnail fully opaque while it flies back: a dimmed
-			// sibling looks like a rendering glitch next to the real window it
-			// is about to land on.
-			let opacity = fade;
+			// The reverse animation keeps every thumbnail fully opaque: a
+			// dimmed sibling looks like a rendering glitch next to the real
+			// window it is about to land on.
+			let opacity = anim_alpha(anim.kind, anim.fade_in, t, th.win.iconic);
 			if let Some(h) = th.dwm {
 				thumbs::apply(
 					h,
@@ -2112,8 +2145,9 @@ impl App {
 	/// Register the window thumbnails and the taskbar bottom first, in the real
 	/// z-order, with the taskbar where the real bar sits. `front` is a thumbnail
 	/// raised above the rest (the window picked in the reverse animation);
-	/// `opacity` is the initial DWM thumbnail opacity.
-	fn restack_thumbnails(&mut self, front: Option<usize>, opacity: u8) {
+	/// `opacity` and `iconic_opacity` are the initial DWM thumbnail opacities
+	/// for ordinary and minimised windows respectively.
+	fn restack_thumbnails(&mut self, front: Option<usize>, opacity: u8, iconic_opacity: u8) {
 		for t in self.thumbs.iter_mut() {
 			if let Some(h) = t.dwm.take() {
 				thumbs::unregister(h);
@@ -2142,7 +2176,15 @@ impl App {
 						}
 					}
 					if let Some(h) = t.dwm {
-						thumbs::apply(h, client, opacity);
+						thumbs::apply(
+							h,
+							client,
+							if t.win.iconic {
+								iconic_opacity
+							} else {
+								opacity
+							},
+						);
 					}
 				}
 			}
@@ -2289,6 +2331,7 @@ impl App {
 			thumbs: self.thumbs.iter().map(|t| t.cur).collect(),
 			dive: self.dive_capture_rects(),
 			hover_thumb: self.hover_thumb,
+			alpha: self.thumb_alpha(true),
 		}
 	}
 
@@ -2332,6 +2375,18 @@ impl App {
 				}
 			}
 		}
+		// Snapshot thumbnails are painted with their own opacity. While that
+		// fades in they have to be redrawn even when their rectangle is
+		// stationary, otherwise the first (nearly transparent) frame would stay
+		// on screen until something else moves.
+		let alpha = self.thumb_alpha(true);
+		if (alpha - self.painted.alpha).abs() > 0.001 {
+			for t in &self.thumbs {
+				if t.capture.is_some() {
+					rects.push(t.cur);
+				}
+			}
+		}
 		let dive = self.dive_capture_rects();
 		if dive != self.painted.dive {
 			rects.extend(self.painted.dive.iter().copied());
@@ -2369,6 +2424,16 @@ impl App {
 		let x = (lparam & 0xffff) as u16 as i16 as f64;
 		let y = ((lparam >> 16) & 0xffff) as u16 as i16 as f64;
 		(x + self.screen.left, y + self.screen.top)
+	}
+
+	/// Opacity of minimised thumbnails. The opening slide fades them in from
+	/// nothing; a view switch matches the DWM opacity of live windows. Ordinary
+	/// windows are opaque during the opening slide.
+	fn thumb_alpha(&self, iconic: bool) -> f64 {
+		match &self.anim {
+			Some(anim) => anim_alpha(anim.kind, anim.fade_in, anim.progress, iconic),
+			None => 1.0,
+		}
 	}
 
 	fn label_rect(&self, t: &Thumb) -> Option<Rect> {
@@ -2905,7 +2970,9 @@ impl App {
 	fn paint_thumb(&self, c: &Canvas, i: usize) {
 		let t = &self.thumbs[i];
 		if let Some(cap) = &t.capture {
-			cap.draw(c.hdc, c.client(t.cur));
+			// A snapshot cannot use DWM's opacity, so blend it by hand with
+			// the same alpha its live-window counterpart would use.
+			cap.draw_faded(c.hdc, c.client(t.cur), self.thumb_alpha(t.win.iconic));
 		} else if t.dwm.is_none() {
 			self.paint_placeholder(c, t);
 		}
@@ -3342,5 +3409,26 @@ mod tests {
 			monitor_of(&monitors, Rect::new(5000.0, 0.0, 5400.0, 300.0)),
 			1
 		);
+	}
+
+	#[test]
+	fn minimised_windows_fade_in_with_the_opening_slide() {
+		// The opening slide fades minimised windows in over the whole
+		// animation, while ordinary windows stay opaque.
+		assert!((anim_alpha(Kind::Intro, false, 0.0, true) - 0.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Intro, false, 0.5, true) - 0.5).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Intro, false, 1.0, true) - 1.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Intro, false, 0.0, false) - 1.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Intro, false, 0.5, false) - 1.0).abs() < 1e-9);
+		// A view switch fades every thumbnail over the first 30% of the
+		// animation, matching the DWM opacity.
+		assert!((minimized_alpha(false, true, 0.0) - 0.0).abs() < 1e-9);
+		assert!((minimized_alpha(false, true, 0.15) - 0.5).abs() < 1e-9);
+		assert!((minimized_alpha(false, true, 0.3) - 1.0).abs() < 1e-9);
+		assert!((minimized_alpha(false, true, 1.0) - 1.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Intro, true, 0.15, false) - 0.5).abs() < 1e-9);
+		// The reverse animation keeps everything opaque.
+		assert!((anim_alpha(Kind::Exit, false, 0.0, true) - 1.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Exit, false, 0.5, false) - 1.0).abs() < 1e-9);
 	}
 }

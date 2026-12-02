@@ -129,6 +129,44 @@ impl Capture {
 			);
 		}
 	}
+
+	/// Draw the snapshot at a constant opacity, so a minimised window can fade
+	/// in over the wallpaper instead of appearing at full strength at once.
+	pub fn draw_faded(&self, hdc: HDC, r: Rect, alpha: f64) {
+		let alpha = alpha.clamp(0.0, 1.0);
+		if alpha <= 0.001 {
+			return;
+		}
+		if alpha >= 0.999 {
+			self.draw(hdc, r);
+			return;
+		}
+		let (l, t, rr, b) = r.to_i32();
+		let blend = BLENDFUNCTION {
+			blend_op: 0, // AC_SRC_OVER
+			blend_flags: 0,
+			source_constant_alpha: (alpha * 255.0).round() as u8,
+			alpha_format: 0,
+		};
+		unsafe {
+			SetStretchBltMode(hdc, HALFTONE);
+			let mut prev = POINT::default();
+			SetBrushOrgEx(hdc, 0, 0, &mut prev);
+			AlphaBlend(
+				hdc,
+				l,
+				t,
+				(rr - l).max(1),
+				(b - t).max(1),
+				self.dc,
+				0,
+				0,
+				self.w,
+				self.h,
+				blend,
+			);
+		}
+	}
 }
 
 impl Drop for Capture {
