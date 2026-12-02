@@ -864,11 +864,14 @@ fn minimized_alpha(opening_slide: bool, fade_in: bool, t: f64) -> f64 {
 /// Opacity of one thumbnail. Minimised windows follow the snapshot curve;
 /// ordinary windows are opaque during the opening slide and use the DWM fade
 /// only when switching views.
-fn anim_alpha(kind: Kind, fade_in: bool, t: f64, iconic: bool) -> f64 {
+fn anim_alpha(kind: Kind, fade_in: bool, t: f64, iconic: bool, selected: bool) -> f64 {
 	if kind == Kind::Relayout {
 		return 1.0;
 	}
 	if iconic {
+		if kind == Kind::Exit && !selected {
+			return (1.0 - t).clamp(0.0, 1.0);
+		}
 		minimized_alpha(kind == Kind::Intro && !fade_in, fade_in, t)
 	} else {
 		fade_alpha(fade_in, t)
@@ -1990,10 +1993,11 @@ impl App {
 			let from = anim.from.get(i).copied().unwrap_or(th.target);
 			let to = anim.to.get(i).copied().unwrap_or(th.target);
 			th.cur = Rect::lerp(from, to, e);
-			// The reverse animation keeps every thumbnail fully opaque: a
-			// dimmed sibling looks like a rendering glitch next to the real
-			// window it is about to land on.
-			let opacity = anim_alpha(anim.kind, anim.fade_in, t, th.win.iconic);
+			// The reverse animation keeps live thumbnails fully opaque, but
+			// minimised ones fade out unless they are the window being
+			// restored.
+			let selected = anim.chosen == Some(i);
+			let opacity = anim_alpha(anim.kind, anim.fade_in, t, th.win.iconic, selected);
 			if let Some(h) = th.dwm {
 				thumbs::apply(
 					h,
@@ -2430,7 +2434,7 @@ impl App {
 			thumbs: self.thumbs.iter().map(|t| t.cur).collect(),
 			dive: self.dive_capture_rects(),
 			hover_thumb: self.hover_thumb,
-			alpha: self.thumb_alpha(true),
+			alpha: self.thumb_alpha(true, false),
 			drag: self.mini_drag_proxy_rect(),
 		}
 	}
@@ -2492,7 +2496,7 @@ impl App {
 		// fades in they have to be redrawn even when their rectangle is
 		// stationary, otherwise the first (nearly transparent) frame would stay
 		// on screen until something else moves.
-		let alpha = self.thumb_alpha(true);
+		let alpha = self.thumb_alpha(true, false);
 		if (alpha - self.painted.alpha).abs() > 0.001 {
 			for t in &self.thumbs {
 				if t.capture.is_some() {
@@ -2548,12 +2552,11 @@ impl App {
 		(x + self.screen.left, y + self.screen.top)
 	}
 
-	/// Opacity of minimised thumbnails. The opening slide fades them in from
-	/// nothing; a view switch matches the DWM opacity of live windows. Ordinary
-	/// windows are opaque during the opening slide.
-	fn thumb_alpha(&self, iconic: bool) -> f64 {
+	/// Opacity of a thumbnail. Minimised windows fade in during the opening
+	/// slide and fade out during the close unless they are the chosen window.
+	fn thumb_alpha(&self, iconic: bool, selected: bool) -> f64 {
 		match &self.anim {
-			Some(anim) => anim_alpha(anim.kind, anim.fade_in, anim.progress, iconic),
+			Some(anim) => anim_alpha(anim.kind, anim.fade_in, anim.progress, iconic, selected),
 			None => 1.0,
 		}
 	}
@@ -3454,10 +3457,11 @@ impl App {
 		if let Some(cap) = &t.capture {
 			// A snapshot cannot use DWM's opacity, so blend it by hand with
 			// the same alpha its live-window counterpart would use.
+			let selected = self.anim.as_ref().and_then(|a| a.chosen) == Some(i);
 			let alpha = if dragging {
 				0.88
 			} else {
-				self.thumb_alpha(t.win.iconic)
+				self.thumb_alpha(t.win.iconic, selected)
 			};
 			cap.draw_faded(c.hdc, c.client(t.cur), alpha);
 		} else if t.dwm.is_none() {
@@ -3909,26 +3913,29 @@ mod tests {
 	}
 
 	#[test]
-	fn minimised_windows_fade_in_with_the_opening_slide() {
+	fn minimised_windows_fade_with_the_animation() {
 		// The opening slide fades minimised windows in over the whole
 		// animation, while ordinary windows stay opaque.
-		assert!((anim_alpha(Kind::Intro, false, 0.0, true) - 0.0).abs() < 1e-9);
-		assert!((anim_alpha(Kind::Intro, false, 0.5, true) - 0.5).abs() < 1e-9);
-		assert!((anim_alpha(Kind::Intro, false, 1.0, true) - 1.0).abs() < 1e-9);
-		assert!((anim_alpha(Kind::Intro, false, 0.0, false) - 1.0).abs() < 1e-9);
-		assert!((anim_alpha(Kind::Intro, false, 0.5, false) - 1.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Intro, false, 0.0, true, false) - 0.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Intro, false, 0.5, true, false) - 0.5).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Intro, false, 1.0, true, false) - 1.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Intro, false, 0.0, false, false) - 1.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Intro, false, 0.5, false, false) - 1.0).abs() < 1e-9);
 		// A view switch fades every thumbnail over the first 30% of the
 		// animation, matching the DWM opacity.
 		assert!((minimized_alpha(false, true, 0.0) - 0.0).abs() < 1e-9);
 		assert!((minimized_alpha(false, true, 0.15) - 0.5).abs() < 1e-9);
 		assert!((minimized_alpha(false, true, 0.3) - 1.0).abs() < 1e-9);
 		assert!((minimized_alpha(false, true, 1.0) - 1.0).abs() < 1e-9);
-		assert!((anim_alpha(Kind::Intro, true, 0.15, false) - 0.5).abs() < 1e-9);
-		// The reverse animation keeps everything opaque.
-		assert!((anim_alpha(Kind::Exit, false, 0.0, true) - 1.0).abs() < 1e-9);
-		assert!((anim_alpha(Kind::Exit, false, 0.5, false) - 1.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Intro, true, 0.15, false, false) - 0.5).abs() < 1e-9);
+		// Closing fades minimised windows out, except the one being restored.
+		assert!((anim_alpha(Kind::Exit, false, 0.0, true, false) - 1.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Exit, false, 0.5, true, false) - 0.5).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Exit, false, 1.0, true, false) - 0.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Exit, false, 0.5, true, true) - 1.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Exit, false, 0.5, false, false) - 1.0).abs() < 1e-9);
 		// A re-pack only moves thumbnails; nothing fades.
-		assert!((anim_alpha(Kind::Relayout, false, 0.0, true) - 1.0).abs() < 1e-9);
-		assert!((anim_alpha(Kind::Relayout, false, 0.5, false) - 1.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Relayout, false, 0.0, true, false) - 1.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Relayout, false, 0.5, false, false) - 1.0).abs() < 1e-9);
 	}
 }

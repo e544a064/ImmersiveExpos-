@@ -197,11 +197,12 @@ windows' real rectangles (with an optional short hold so you can see that
 starting state); the reverse animation returns every thumbnail to its window's
 rectangle, so hiding the overlay at the end is seamless. Cross-desktop view
 changes fade the new thumbnails in via the DWM thumbnail opacity. Minimised
-windows are faded in separately: during the opening slide they start fully
+windows are handled separately: during the opening slide they start fully
 transparent and reach full opacity as the animation lands, instead of popping
 into existence at their restored position. A view switch fades them with the
-other thumbnails. Where DWM cannot supply a thumbnail, the `PrintWindow`
-snapshot is alpha-blended by hand with the same curve.
+other thumbnails, and the closing animation fades them back out — except the
+window being restored, which stays opaque. Where DWM cannot supply a thumbnail,
+the `PrintWindow` snapshot is alpha-blended by hand with the same curve.
 
 The background, wallpaper and left strip only change when the view or the hover
 state does, so they are painted once into cached bitmaps (the strip on its own,
