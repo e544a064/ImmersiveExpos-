@@ -298,6 +298,9 @@ struct Activate {
 enum Kind {
 	Intro,
 	Exit,
+	/// Re-pack the current view after a window has moved to another desktop.
+	/// Only thumbnail positions change: nothing fades, slides or switches.
+	Relayout,
 }
 
 struct Anim {
@@ -847,6 +850,9 @@ fn minimized_alpha(opening_slide: bool, fade_in: bool, t: f64) -> f64 {
 /// ordinary windows are opaque during the opening slide and use the DWM fade
 /// only when switching views.
 fn anim_alpha(kind: Kind, fade_in: bool, t: f64, iconic: bool) -> f64 {
+	if kind == Kind::Relayout {
+		return 1.0;
+	}
 	if iconic {
 		minimized_alpha(kind == Kind::Intro && !fade_in, fade_in, t)
 	} else {
@@ -1653,17 +1659,41 @@ impl App {
 		self.invalidate();
 	}
 
-	/// Re-pack the current view instantly, after a window has left it for
-	/// another desktop. No intro animation: the remaining thumbnails stay put.
-	fn relayout_view_now(&mut self) {
+	/// Re-pack the current view after a window has left it, easing the
+	/// remaining thumbnails into their new positions. Nothing fades, slides or
+	/// switches.
+	fn relayout_view(&mut self) {
 		self.hover_mini = None;
 		self.hover_card = None;
+		let old: Vec<(HWND, Rect)> = self.thumbs.iter().map(|t| (t.win.hwnd, t.cur)).collect();
 		let (_, to) = self.build_thumbs();
-		for (t, target) in self.thumbs.iter_mut().zip(to) {
-			t.cur = target;
+		let from: Vec<Rect> = self
+		. thumbs
+		. iter()
+		. map(|t| {
+			old
+			. iter()
+			. find(|(h, _)| *h == t.win.hwnd)
+			. map_or(t.target, |(_, r)| *r)
+		})
+		. collect();
+		for (t, r) in self.thumbs.iter_mut().zip(from.iter().copied()) {
+			t.cur = r;
 		}
 		self.restack_thumbnails(None, 255, 255);
-		self.anim = None;
+		self.anim = Some(Anim {
+			start_at: Instant::now(),
+			dur: self.duration_ms / 1000.0,
+			from,
+			to,
+			kind: Kind::Relayout,
+			chosen: None,
+			fade_in: false,
+			slide: false,
+			strip_from: 0.0,
+			taskbar_from: self.taskbar_height(),
+			progress: 0.0,
+		});
 		self.scene_rev = self.scene_rev.wrapping_add(1);
 		self.invalidate();
 	}
@@ -1931,6 +1961,7 @@ impl App {
 					self.apply_taskbar();
 				}
 				Kind::Exit => self.slide_out(anim.strip_from, anim.taskbar_from, e),
+				Kind::Relayout => {}
 			}
 		}
 
@@ -2789,7 +2820,7 @@ impl App {
 		// Register the minis first so the main thumbnails stay above them in
 		// the DWM stacking order.
 		self.rebuild_minis();
-		self.relayout_view_now();
+		self.relayout_view();
 		true
 	}
 
@@ -3716,5 +3747,8 @@ mod tests {
 		// The reverse animation keeps everything opaque.
 		assert!((anim_alpha(Kind::Exit, false, 0.0, true) - 1.0).abs() < 1e-9);
 		assert!((anim_alpha(Kind::Exit, false, 0.5, false) - 1.0).abs() < 1e-9);
+		// A re-pack only moves thumbnails; nothing fades.
+		assert!((anim_alpha(Kind::Relayout, false, 0.0, true) - 1.0).abs() < 1e-9);
+		assert!((anim_alpha(Kind::Relayout, false, 0.5, false) - 1.0).abs() < 1e-9);
 	}
 }

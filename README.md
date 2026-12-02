@@ -49,8 +49,8 @@ DWM thumbnails**:
   desktop is switched to instantly and the window is focused in one go.
 * **Drag a thumbnail** from the main view onto a desktop card to move the
   window to that desktop. Nothing navigates: the overlay stays on the same
-  view, the remaining windows re-pack, and the miniature previews update
-  immediately.
+  view, the remaining windows re-pack with an ease-in-out transition, and the
+  miniature previews update immediately.
 * **Clicking a thumbnail** reverses the animation (the clicked thumbnail is
   raised above the other windows, which keep their normal stacking), then the
   app exits and the corresponding window is focused - switching virtual
