@@ -109,16 +109,29 @@ impl Drop for Thumb {
 	}
 }
 
-/// A main-view thumbnail picked up and dragged towards a desktop miniature.
+/// Where a drag started: a window in the main view, or a window inside one of
+/// the desktop miniatures.
+#[derive(Clone, Copy)]
+enum DragSource {
+	Thumb(usize),
+	Mini { desktop: usize, thumb: usize },
+}
+
+/// A window thumbnail picked up and dragged towards a desktop miniature.
 struct Drag {
-	thumb: usize,
-	/// Where the thumbnail was before it was picked up.
+	source: DragSource,
+	/// Where the thumbnail was before it was picked up (screen coordinates).
 	origin: Rect,
 	/// Press position, for the click/drag threshold.
 	start: (f64, f64),
 	active: bool,
 	/// Desktop currently under the pointer, when it is a valid target.
 	target: Option<usize>,
+	/// Current proxy rectangle (screen coordinates).
+	proxy: Rect,
+	/// Extra DWM thumbnail used as the proxy when dragging out of a
+	/// miniature (the miniature's own thumbnail stays in the strip).
+	proxy_handle: Option<HTHUMBNAIL>,
 }
 
 /// Off-screen copy of the whole overlay. Everything is painted here and then
@@ -176,6 +189,8 @@ struct Painted {
 	hover_thumb: Option<usize>,
 	/// Opacity used for minimised thumbnails in the last frame.
 	alpha: f64,
+	/// Proxy rectangle of a miniature drag in the last frame.
+	drag: Option<Rect>,
 }
 
 impl Drop for Scene {
@@ -1662,7 +1677,7 @@ impl App {
 	/// Re-pack the current view after a window has left it, easing the
 	/// remaining thumbnails into their new positions. Nothing fades, slides or
 	/// switches.
-	fn relayout_view(&mut self) {
+	fn relayout_view(&mut self, seed: Option<(HWND, Rect)>) {
 		self.hover_mini = None;
 		self.hover_card = None;
 		let old: Vec<(HWND, Rect)> = self.thumbs.iter().map(|t| (t.win.hwnd, t.cur)).collect();
@@ -1674,7 +1689,9 @@ impl App {
 			old
 			. iter()
 			. find(|(h, _)| *h == t.win.hwnd)
-			. map_or(t.target, |(_, r)| *r)
+			. map(|(_, r)| *r)
+			. or_else(|| seed.filter(|(h, _)| *h == t.win.hwnd).map(|(_, r)| r))
+			.unwrap_or(t.target)
 		})
 		. collect();
 		for (t, r) in self.thumbs.iter_mut().zip(from.iter().copied()) {
@@ -1906,7 +1923,10 @@ impl App {
 	/// once a close animation has landed.
 	fn hide(&mut self) {
 		self.taskbar = None;
-		if self.drag.take().is_some() {
+		if let Some(drag) = self.drag.take() {
+			if let Some(h) = drag.proxy_handle {
+				thumbs::unregister(h);
+			}
 			unsafe {
 				if GetCapture() == self.hwnd {
 					ReleaseCapture();
@@ -2411,6 +2431,20 @@ impl App {
 			dive: self.dive_capture_rects(),
 			hover_thumb: self.hover_thumb,
 			alpha: self.thumb_alpha(true),
+			drag: self.mini_drag_proxy_rect(),
+		}
+	}
+
+	/// Rect that must be repainted when a miniature's drag proxy moves. Main
+	/// view proxies are covered by the thumbnail rectangles already.
+	fn mini_drag_proxy_rect(&self) -> Option<Rect> {
+		let drag = self.drag.as_ref()?;
+		if !drag.active {
+			return None;
+		}
+		match drag.source {
+			DragSource::Mini { .. } => Some(drag.proxy.inflate(4.0 * self.dpi / 96.0)),
+			DragSource::Thumb(_) => None,
 		}
 	}
 
@@ -2464,6 +2498,15 @@ impl App {
 				if t.capture.is_some() {
 					rects.push(t.cur);
 				}
+			}
+		}
+		let drag = self.mini_drag_proxy_rect();
+		if drag != self.painted.drag {
+			if let Some(r) = self.painted.drag {
+				rects.push(r);
+			}
+			if let Some(r) = drag {
+				rects.push(r);
 			}
 		}
 		let dive = self.dive_capture_rects();
@@ -2610,10 +2653,34 @@ impl App {
 			self.view
 		));
 
-		// A window inside a desktop miniature: dive into that desktop and then
-		// jump straight to the window.
+		// A window inside a desktop miniature: either pick it up for a move, or
+		// (on a plain click) dive into that desktop and jump to the window.
 		if let Some((d, Some(t))) = self.hit_mini(x, y) {
-			if let Some(win) = self.minis.get(d).and_then(|m| m.thumbs.get(t)) {
+			let draggable = !self.animating()
+				&& self
+				. minis
+				. get(d)
+				. and_then(|m| m.thumbs.get(t))
+				. is_some_and(|mt| mt.win.desktop.is_some());
+			if draggable {
+				let origin = self.minis[d].thumbs[t].rect.translate(self.strip_dx, 0.0);
+				self.drag = Some(Drag {
+					source: DragSource::Mini {
+						desktop: d,
+						thumb: t,
+					},
+					origin,
+					start: (x, y),
+					active: false,
+					target: None,
+					proxy: origin,
+					proxy_handle: None,
+				});
+				unsafe {
+					SetCapture(self.hwnd);
+				}
+				self.update_cursor();
+			} else if let Some(win) = self.minis.get(d).and_then(|m| m.thumbs.get(t)) {
 				self.request = Some(Request::Dive {
 					mini: d,
 					win: win.win.clone(),
@@ -2639,11 +2706,13 @@ impl App {
 			if draggable {
 				let origin = self.thumbs[i].cur;
 				self.drag = Some(Drag {
-					thumb: i,
+					source: DragSource::Thumb(i),
 					origin,
 					start: (x, y),
 					active: false,
 					target: None,
+					proxy: origin,
+					proxy_handle: None,
 				});
 				unsafe {
 					SetCapture(self.hwnd);
@@ -2670,19 +2739,41 @@ impl App {
 		4.0 * self.dpi / 96.0
 	}
 
-	/// The desktop under the pointer if dropping the dragged thumb there
+	/// The desktop of the window behind a drag source.
+	fn drag_source_desktop(&self, source: DragSource) -> Option<usize> {
+		match source {
+			DragSource::Thumb(i) => self.thumbs.get(i)?.win.desktop,
+			DragSource::Mini { desktop, thumb } => {
+				self.minis.get(desktop)?.thumbs.get(thumb)?.win.desktop
+			}
+		}
+	}
+
+	fn drag_source_window(&self, source: DragSource) -> Option<&WinInfo> {
+		match source {
+			DragSource::Thumb(i) => self.thumbs.get(i).map(|t| &t.win),
+			DragSource::Mini { desktop, thumb } => {
+				self.minis.get(desktop)?.thumbs.get(thumb).map(|t| &t.win)
+			}
+		}
+	}
+
+	/// The desktop under the pointer if dropping the dragged window there
 	/// would actually move it.
-	fn drop_target(&self, thumb: usize, x: f64, y: f64) -> Option<usize> {
-		let from = self.thumbs.get(thumb)?.win.desktop?;
+	fn drop_target(&self, source: DragSource, x: f64, y: f64) -> Option<usize> {
+		let from = self.drag_source_desktop(source)?;
 		let (desktop, _) = self.hit_mini(x, y)?;
 		(desktop != from).then_some(desktop)
 	}
 
 	/// A small proxy that follows the pointer, offset so the miniature under
 	/// the cursor is not covered.
-	fn drag_proxy(&self, origin: Rect, x: f64, y: f64) -> Rect {
+	fn drag_proxy(&self, origin: Rect, x: f64, y: f64, upscale: bool) -> Rect {
 		let s = self.dpi / 96.0;
-		let k = (260.0 * s / origin.w().max(1.0)).min(1.0);
+		let max_w = if upscale { 220.0 * s } else { 260.0 * s };
+		let max_h = 280.0 * s;
+		let k = (max_w / origin.w().max(1.0)).min(max_h / origin.h().max(1.0));
+		let k = if upscale { k } else { k.min(1.0) };
 		let r = Rect::from_xywh(
 			x + 18.0 * s,
 			y + 14.0 * s,
@@ -2707,15 +2798,39 @@ impl App {
 			self.hover_thumb = None;
 			self.hover_mini = None;
 			self.hover_card = None;
-			// Put the dragged thumbnail above all the others.
-			self.restack_thumbnails(Some(drag.thumb), 255, 255);
+			if let DragSource::Thumb(i) = drag.source {
+				// Put the dragged thumbnail above all the others.
+				self.restack_thumbnails(Some(i), 255, 255);
+			}
 		}
-		drag.target = self.drop_target(drag.thumb, x, y);
-		let proxy = self.drag_proxy(drag.origin, x, y);
-		if let Some(t) = self.thumbs.get_mut(drag.thumb) {
-			t.cur = proxy;
-			if let Some(h) = t.dwm {
-				thumbs::apply(h, self.to_client(proxy), 224);
+		drag.target = self.drop_target(drag.source, x, y);
+		let upscale = matches!(drag.source, DragSource::Mini { .. });
+		let proxy = self.drag_proxy(drag.origin, x, y, upscale);
+		drag.proxy = proxy;
+		match drag.source {
+			DragSource::Thumb(i) => {
+				if let Some(t) = self.thumbs.get_mut(i) {
+					t.cur = proxy;
+					if let Some(h) = t.dwm {
+						thumbs::apply(h, self.to_client(proxy), 224);
+					}
+				}
+			}
+			DragSource::Mini { desktop, thumb } => {
+				let Some(mini) = self
+				. minis
+				. get(desktop)
+				. and_then(|m| m.thumbs.get(thumb))
+				else {
+					self.drag = Some(drag);
+					return;
+				};
+				if mini.capture.is_none() && drag.proxy_handle.is_none() {
+					drag.proxy_handle = thumbs::register(self.hwnd, mini.win.hwnd);
+				}
+				if let Some(h) = drag.proxy_handle {
+					thumbs::apply(h, self.to_client(proxy), 224);
+				}
 			}
 		}
 		self.drag = Some(drag);
@@ -2723,16 +2838,21 @@ impl App {
 		self.invalidate();
 	}
 
-	/// Drop the dragged thumbnail back where it came from.
-	fn restore_drag_visual(&mut self, drag: Drag) {
-		if let Some(t) = self.thumbs.get_mut(drag.thumb) {
-			t.cur = drag.origin;
-			if let Some(h) = t.dwm {
-				thumbs::apply(h, self.to_client(drag.origin), 255);
-			}
+	/// Put a cancelled drag back the way it was.
+	fn cancel_drag_visual(&mut self, drag: Drag) {
+		if let Some(h) = drag.proxy_handle {
+			thumbs::unregister(h);
 		}
-		self.restack_thumbnails(None, 255, 255);
-		self.hover_thumb = None;
+		if let DragSource::Thumb(i) = drag.source {
+			if let Some(t) = self.thumbs.get_mut(i) {
+				t.cur = drag.origin;
+				if let Some(h) = t.dwm {
+					thumbs::apply(h, self.to_client(drag.origin), 255);
+				}
+			}
+			self.restack_thumbnails(None, 255, 255);
+			self.hover_thumb = None;
+		}
 		self.update_cursor();
 		self.invalidate();
 	}
@@ -2745,7 +2865,7 @@ impl App {
 			ReleaseCapture();
 		}
 		if drag.active {
-			self.restore_drag_visual(drag);
+			self.cancel_drag_visual(drag);
 		} else {
 			self.invalidate();
 		}
@@ -2756,71 +2876,100 @@ impl App {
 			return;
 		};
 		if drag.active {
-			self.restore_drag_visual(drag);
+			self.cancel_drag_visual(drag);
 		}
 	}
 
 	fn on_lbutton_up(&mut self, lparam: LPARAM) {
-		let Some(drag) = self.drag.take() else {
+		let Some(mut drag) = self.drag.take() else {
 			return;
 		};
 		unsafe {
 			ReleaseCapture();
 		}
+		// The proxy is only visual; the real move starts from the drop point.
+		if let Some(h) = drag.proxy_handle.take() {
+			thumbs::unregister(h);
+		}
 		if !drag.active {
-			// A press without movement is still a click: close towards the
-			// window exactly as before.
-			if !self.exit_started() && self.dive.is_none() {
-				self.request = Some(Request::Exit {
-					chosen: Some(drag.thumb),
-					switch_to_view: false,
-				});
+			match drag.source {
+				DragSource::Thumb(i) => {
+					// A press without movement is still a click: close towards
+					// the window exactly as before.
+					if !self.exit_started() && self.dive.is_none() {
+						self.request = Some(Request::Exit {
+							chosen: Some(i),
+							switch_to_view: false,
+						});
+					}
+				}
+				DragSource::Mini { desktop, thumb } => {
+					if let Some(win) = self
+					. minis
+					. get(desktop)
+					. and_then(|m| m.thumbs.get(thumb))
+					{
+						self.request = Some(Request::Dive {
+							mini: desktop,
+							win: win.win.clone(),
+						});
+					}
+				}
 			}
 			return;
 		}
 		let (x, y) = self.mouse_pos(lparam);
-		if let Some(target) = self.drop_target(drag.thumb, x, y) {
-			if self.move_thumb_to_desktop(drag.thumb, target) {
+		if let Some(target) = self.drop_target(drag.source, x, y) {
+			if self.move_drag_to_desktop(&drag, target) {
 				self.update_cursor();
 				return;
 			}
 		}
-		self.restore_drag_visual(drag);
+		self.cancel_drag_visual(drag);
 	}
 
-	/// Move the window behind `thumb` to `target` and update every view that
-	/// shows it. Returns false when the move was a no-op or failed.
-	fn move_thumb_to_desktop(&mut self, thumb: usize, target: usize) -> bool {
-		let Some(t) = self.thumbs.get(thumb) else {
+	/// Move the dragged window to `target` and update every view that shows it.
+	/// Returns false when the move was a no-op or failed.
+	fn move_drag_to_desktop(&mut self, drag: &Drag, target: usize) -> bool {
+		let Some(win) = self.drag_source_window(drag.source).cloned() else {
 			return false;
 		};
-		let hwnd = t.win.hwnd;
-		let Some(from) = t.win.desktop else {
+		let Some(from) = win.desktop else {
 			return false;
 		};
 		if from == target || target >= self.desktops.list.len() {
 			return false;
 		}
-		if !self.desktops.move_window(hwnd, target) {
+		if !self.desktops.move_window(win.hwnd, target) {
 			debug_log(&format!(
 				"drag: could not move window {:#X} to desktop {target}",
-				hwnd
+				win.hwnd
 			));
 			return false;
 		}
 		for w in &mut self.all {
-			if w.hwnd == hwnd {
+			if w.hwnd == win.hwnd {
 				w.desktop = Some(target);
 			}
 		}
 		debug_log(&format!(
 			"drag: moved window {:#X} from desktop {from} to {target}",
-			hwnd
+			win.hwnd
 		));
+		let was_in_view = from == self.view;
+		let now_in_view = target == self.view;
 		// Register the minis first so the main thumbnails stay above them in
 		// the DWM stacking order.
 		self.rebuild_minis();
-		self.relayout_view();
+		if was_in_view != now_in_view {
+			// The window entered or left the main view: animate the re-pack.
+			let seed = now_in_view.then_some((win.hwnd, drag.proxy));
+			self.relayout_view(seed);
+		} else {
+			// Only the miniature previews changed.
+			self.scene_rev = self.scene_rev.wrapping_add(1);
+			self.invalidate();
+		}
 		true
 	}
 
@@ -3002,7 +3151,12 @@ impl App {
 		}
 
 		let front = self.anim.as_ref().and_then(|a| a.chosen);
-		let drag = self.drag.as_ref().filter(|d| d.active).map(|d| d.thumb);
+		let drag = self.drag.as_ref().filter(|d| d.active).and_then(|d| {
+			match d.source {
+				DragSource::Thumb(i) => Some(i),
+				DragSource::Mini { .. } => None,
+			}
+		});
 		for i in 0..self.thumbs.len() {
 			if Some(i) != front && Some(i) != drag {
 				self.paint_thumb(&c, i);
@@ -3018,6 +3172,7 @@ impl App {
 				self.paint_thumb(&c, i);
 			}
 		}
+		self.paint_drag_proxy(&c);
 
 		// Snapshot (minimised) windows have no live thumbnail, so their dive
 		// copies are drawn here at the interpolated rectangles.
@@ -3263,13 +3418,38 @@ impl App {
 		);
 	}
 
+	/// Draw the proxy for a drag that started inside a desktop miniature. Live
+	/// windows use a DWM thumbnail registered for the proxy; snapshots are
+	/// painted here at the proxy rectangle.
+	fn paint_drag_proxy(&self, c: &Canvas) {
+		let Some(drag) = self.drag.as_ref().filter(|d| d.active) else {
+			return;
+		};
+		let DragSource::Mini { desktop, thumb } = drag.source else {
+			return;
+		};
+		let Some(mini) = self
+		. minis
+		. get(desktop)
+		. and_then(|m| m.thumbs.get(thumb))
+		else {
+			return;
+		};
+		let r = c.client(drag.proxy);
+		if let Some(cap) = &mini.capture {
+			cap.draw_faded(c.hdc, r, 0.88);
+		}
+		let s = self.dpi / 96.0;
+		c.stroke_round(r.inflate(2.5 * s), 9.0 * s, 2.0, THEME.accent);
+	}
+
 	fn paint_thumb(&self, c: &Canvas, i: usize) {
 		let t = &self.thumbs[i];
 		let dragging = (
 			self
 			. drag
 			. as_ref()
-			. is_some_and(|d| d.active && d.thumb == i)
+			. is_some_and(|d| d.active && matches!(d.source, DragSource::Thumb(n) if n == i))
 		);
 		if let Some(cap) = &t.capture {
 			// A snapshot cannot use DWM's opacity, so blend it by hand with
