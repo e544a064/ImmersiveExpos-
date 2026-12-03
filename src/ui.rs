@@ -859,6 +859,17 @@ fn argb(color: u32) -> u32 {
 	| ((color >> 16) & 0x0000_00FF)
 }
 
+/// Whether clicking a window inside a desktop miniature should play the dive.
+/// The transition belongs to the *viewed* desktop, which is not necessarily
+/// the real OS current desktop. An OS switch is only needed when the target is
+/// not already current; only then is the instant switcher required.
+fn dive_allowed(view: usize, target: Option<usize>, current: usize, instant: bool) -> bool {
+	let Some(target) = target else {
+		return false;
+	};
+	target != view && (target == current || instant)
+}
+
 /// Opacity used by the DWM thumbnails' view-switch fade. The initial slide-in
 /// keeps live windows opaque because they have a real window to travel from.
 fn fade_alpha(fade_in: bool, t: f64) -> f64 {
@@ -1409,7 +1420,7 @@ impl App {
 	/// Start the dive into another desktop for a window clicked inside one of
 	/// this overlay's miniatures. Returns the direction the current windows
 	/// leave in (true = towards the top) when the transition applies, or `None`
-	/// when it does not (the window is already on the current desktop, or the
+	/// when it does not (the window is already on the viewed desktop, or the
 	/// switch cannot be instant).
 	fn begin_dive(
 		&mut self,
@@ -1422,8 +1433,12 @@ impl App {
 			return None;
 		}
 		self.desktops.refresh_current();
-		let needs_switch = win.desktop.is_some_and(|d| d != self.desktops.current);
-		if !needs_switch || !self.desktops.has_instant_switch() {
+		if !dive_allowed(
+			self.view,
+			win.desktop,
+			self.desktops.current,
+			self.desktops.has_instant_switch(),
+		) {
 			return None;
 		}
 
@@ -1502,7 +1517,7 @@ impl App {
 
 		// The current desktop leaves towards the top when the target is later in
 		// the list and towards the bottom when it is earlier, like a page turn.
-		let up = desktop > self.desktops.current;
+		let up = desktop > self.view;
 		let travel = if up {
 			-1.0
 		} else {
@@ -4187,5 +4202,21 @@ mod tests {
 		// A re-pack only moves thumbnails; nothing fades.
 		assert!((anim_alpha(Kind::Relayout, false, 0.0, true, false) - 1.0).abs() < 1e-9);
 		assert!((anim_alpha(Kind::Relayout, false, 0.5, false, false) - 1.0).abs() < 1e-9);
+	}
+
+	#[test]
+	fn dives_from_a_miniature_of_another_viewed_desktop() {
+		// The exact reported case: viewing desktop 2, OS still on desktop 1,
+		// clicking a window in desktop 1's miniature. No OS switch is needed,
+		// so even without the instant switcher the dive must play.
+		assert!(dive_allowed(1, Some(0), 0, false));
+		// A real switch still requires the instant switcher.
+		assert!(dive_allowed(0, Some(1), 0, true));
+		assert!(!dive_allowed(0, Some(1), 0, false));
+		// The miniature for the desktop already being viewed is an ordinary
+		// close, not a dive.
+		assert!(!dive_allowed(1, Some(1), 0, true));
+		// Pinned windows keep their old no-dive behaviour.
+		assert!(!dive_allowed(1, None, 0, true));
 	}
 }
