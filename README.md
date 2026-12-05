@@ -5,6 +5,45 @@ A spatial, Task View–like window switcher for Windows, written in pure Rust wi
 
 ![ImmersiveExposé](docs/screenshot.png)
 
+## AI use disclosure
+
+This is not a project, this is just a fix to a problem I have with Windows.
+So I don't want to spend any time on this, I just want the problem to be fixed.
+This program is 100% coded by an agent and I never read the code.
+I'm not saying it's a good thing to do with any project, but as I said,
+this is not a project.
+
+## What problem does it solve?
+
+Windows's Task View is basically useless, and I'll tell you why.
+The main reason is that Alt-Tab exists and Task View is not different enough.
+
+Problems:
+1. Task View still needs you to use a two-key shortcut exactly next to Alt-Tab
+to open. While every other OS has hotcorners.
+2. Task View displays virtual desktops, that's one thing Alt-Tab does not.
+But you can't easily switch to another desktop and remain in Task View. Either
+you use the key shortcut and you get an animation outside of Task View, or you
+click a desktop but then you're not on your target window and need to open it
+again.
+3. Task View orders by recent, it does not place windows near their real
+positions, so you can't use that information to find your windows. That's the
+same order as Alt-Tab, if I knew their positions recent-wise, I'd use Alt-Tab.
+4. Task View resizes all windows to the same size so you can't use that
+information either to find your window. Same, Alt-Tab does the same, I don't
+need Alt-Tab 2.
+
+Solutions?:
+1. ✅ Can be solved with [TaskViewHotCorner](https://github.com/e544a064/TaskViewHotCorner),
+yay, 1 problem solved
+2. ❌ Can be solved with [TaskViewHotCorner](https://github.com/e544a064/TaskViewHotCorner)'s
+scroll wheel feature on Task View. Actually no, because if you have many
+windows, you need to scroll on Task View to see more windows...
+3. ❌ Can't be fixed
+4. ❌ Can't be fixed
+
+So yeah, the real solution is, re-create task view but correctly.
+
 ## What it does
 
 The program lives in the notification area and opens a full-screen overlay on
